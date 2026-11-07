@@ -112,3 +112,20 @@
                 " + <var class=\"v\">chairs</var>"
                 " − 5<var class=\"v\">y</var>")
            out))))
+
+;; B-20261103-1: 1.5.3 made certify exact past a long (B-20261102-1) but the viewer's own steps still
+;; subtracted and multiplied Longs with overflow-checked arithmetic, so lein lp-view printed
+;; "FAIL lp-view ... -- long overflow" for the very instances the 1.5.3 regression test certifies.
+(def ^:private beyond-a-long
+  {"a -2^63 margin" [{:matrix [[1]] :capacities [1] :margins [Long/MIN_VALUE]} {:plan [0] :prices [0]}]
+   "a -2^63 coefficient" [{:matrix [[Long/MIN_VALUE]] :capacities [0] :margins [-1]} {:plan [0] :prices [0]}]
+   "an objective past 2^63" [{:matrix [[1]] :capacities [18446744073709551616N] :margins [4294967296]}
+                             {:plan [18446744073709551616N] :prices [4294967296]}]})
+
+(deftest the-viewer-computes-its-steps-beyond-a-long
+  (doseq [[label [instance certificate]] beyond-a-long]
+    (testing label
+      (let [data (lp-view/view-data @env instance certificate)
+            e (first (:examples data))]
+        (is (map? e))
+        (is (#{:certified :rejected} (get-in e [:certify :status])))))))

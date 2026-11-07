@@ -7,7 +7,8 @@
   (:maximize, :minimize) and :equalities [{:row :value}]; the certificate is {:plan :prices} with
   :equality-prices when there are equalities. Numbers are exact rationals. Optional text for the
   page (:title :story :source :objective-label, :variables [{:name :label}], :constraints
-  [\"..\"]) may sit in the instance file; it is shown as given and never checked.
+  [\"..\"]) may sit in the instance file; it is shown as given and never checked. Any other key, in
+  either file, is refused naming the nearest known key (B-20261104-1).
 
   Untrusted. The verdict is certify's: the kernel checks one instance of
   optimization/signed-lp-optimality-certificate-on. The page also shows each comparison that proof
@@ -36,7 +37,7 @@
             (-> (:environment r) lp-on/extend-environment decide-order/extend-environment))))
 
 (defn- q [v] (str (rationalize v)))
-(defn- dot [a b] (reduce + 0 (map * (map rationalize a) (map rationalize b))))
+(defn- dot [a b] (reduce +' 0 (map *' (map rationalize a) (map rationalize b))))
 (def ^:private szero (f/const* 'signed/zero []))
 (defn- call [name & args] (apply f/app (f/const* name []) args))
 
@@ -65,21 +66,21 @@
         sadd #(call 'signed/add %1 %2) sneg #(call 'signed/negate %)
         primal (dot margins plan) dual (dot capacities prices)]
     {:rows (vec (for [i (range (count capacities)) :let [act (dot (matrix i) plan) at (f/app (row-activity x) [:nat i])
-                                                         bt (f/app b [:nat i]) slack (- (rationalize (capacities i)) act)]]
+                                                         bt (f/app b [:nat i]) slack (-' (rationalize (capacities i)) act)]]
                   {:index i :activity (confirm env at act) :capacity (q (capacities i))
                    :within-capacity (decide env at bt) :slack (confirm env (sadd bt (sneg at)) slack)
                    :price (q (prices i)) :price-nonnegative (decide env szero (f/app y [:nat i]))
-                   :binding (zero? slack) :complementary (q (* slack (rationalize (prices i))))}))
+                   :binding (zero? slack) :complementary (q (*' slack (rationalize (prices i))))}))
      :columns (vec (for [j (range (count margins)) :let [price (dot (map #(nth % j) matrix) prices) pt (f/app dual-price [:nat j])
-                                                         ct (f/app c [:nat j]) reduced (- price (rationalize (margins j)))]]
+                                                         ct (f/app c [:nat j]) reduced (-' price (rationalize (margins j)))]]
                      {:index j :plan (q (plan j)) :margin (q (margins j))
                       :plan-nonnegative (decide env szero (f/app x [:nat j]))
                       :column-price (confirm env pt price) :covers-margin (decide env ct pt)
-                      :reduced-cost (confirm env (sadd pt (sneg ct)) reduced) :complementary (q (* reduced (rationalize (plan j))))}))
+                      :reduced-cost (confirm env (sadd pt (sneg ct)) reduced) :complementary (q (*' reduced (rationalize (plan j))))}))
      :primal-objective (confirm env (objective x) primal)
      :dual-objective (confirm env dual-objective dual)
      :objectives-equal (kcheck env (#'lp/computed-equivalence dual-objective (objective x)) (#'lp/seq-equiv dual-objective (objective x)))
-     :gap (q (- dual primal))
+     :gap (q (-' dual primal))
      :controls {:objective-off-by-one (confirm env (objective x) (inc primal))
                 :activity-off-by-one (confirm env (f/app (row-activity x) [:nat 0]) (inc (dot (matrix 0) plan)))
                 :capacity-exceeded (decide env (#'lp/signed-literal (inc (rationalize (capacities 0)))) (f/app b [:nat 0]))}}))
@@ -93,12 +94,45 @@
     (sequential? (:matrix data)) (update :matrix #(mapv vec %))
     (sequential? (:equalities data)) (update :equalities #(mapv (fn [e] (update e :row vec)) %))))
 
+(def page-keys
+  "The instance file's optional page text, shown as given and never checked."
+  #{:title :story :source :objective-label :variables :constraints})
+
+(def ^:private variable-keys #{:name :label})
+
+(defn unknown-key-problem
+  "nil, or the refusal for the first key lp-view does not read (B-20261104-1: such a key was dropped
+  without a word, so `:sence :minimize` certified the plan for maximize and `:equality` for
+  :equalities dropped the equality row): in the instance file, anything but the LP's keys and the
+  page text; in the certificate file, anything but :plan :prices :equality-prices; in an entry of
+  :variables, anything but :name :label. The message names the key and the nearest known one, and
+  a key that belongs in the other file says so. (An unknown key inside an equality is refused by
+  shape-problem, which checked-data calls next.)"
+  [instance certificate]
+  (let [instance-known (into lp/instance-keys page-keys)
+        problem (fn [what m known other other-file]
+                  (when-let [{:keys [key nearest message]} (lp/unknown-key m known what)]
+                    {:status :rejected :error/category :lp-certificate/unknown-key :key key :nearest nearest
+                     :message (if (contains? other key)
+                                (str "unknown " what " " (pr-str key) "; " (pr-str key) " belongs in the " other-file " file")
+                                message)}))]
+    (or (problem "instance key" instance instance-known lp/certificate-keys "certificate")
+        (problem "certificate key" certificate lp/certificate-keys instance-known "instance")
+        (when (sequential? (:variables instance))
+          (some (fn [[j v]]
+                  (when-let [{:keys [key nearest message]} (and (map? v) (lp/unknown-key v variable-keys "key" (str ":variables entry " j)))]
+                    {:status :rejected :error/category :lp-certificate/unknown-key :key key :nearest nearest :message message}))
+                (map-indexed vector (:variables instance)))))))
+
 (defn checked-data
   "What certify is given: the instance's LP fields with the certificate's. Throws, naming the field,
   when the shape is wrong (rainbow.or.lp-certificate/shape-problem): a plan or price vector of the
   wrong length or an entry that is not an exact rational is refused before anything is checked or
-  written, never shown as certified."
+  written, never shown as certified. A key lp-view does not read is refused the same way, naming it
+  and the nearest known key (unknown-key-problem, B-20261104-1)."
   [instance certificate]
+  (when-let [problem (unknown-key-problem instance certificate)]
+    (throw (ex-info (:message problem) (assoc (dissoc problem :status) :lp-view/refused :unknown-key))))
   (let [checked (merge (select-keys instance [:matrix :capacities :margins :sense :equalities])
                        (select-keys certificate [:plan :prices :equality-prices]))]
     (when-let [problem (lp/shape-problem checked)]
@@ -160,6 +194,12 @@
      :theorems {:optimality {:name "optimization/signed-lp-optimality-certificate-on"
                              :axioms (mapv str (kernel/axioms env 'optimization/signed-lp-optimality-certificate-on))}}
      :examples [e]}))
+
+(def ^:private unknown-key-check
+  (str "Check the spelling: the instance keys are :matrix :capacities :margins, optionally :sense and "
+       ":equalities [{:row :value}], with page text :title :story :source :objective-label :variables "
+       "[{:name :label}] :constraints; the certificate keys are :plan :prices :equality-prices. "
+       "Nothing was checked or written."))
 
 (def ^:private usage
   "usage: lein lp-view <instance.edn> <certificate.edn> [out-dir] [--checkpoint path] [--offline]")
@@ -236,9 +276,11 @@
                      (catch clojure.lang.ExceptionInfo e
                        (throw (failure (str instance-path " " certificate-path)
                                        (str (.getMessage e) " (" (:error/category (ex-data e)) ")")
-                                       (str "Check that :plan has one entry per column (:margins), :prices one per row "
-                                            "(:capacities), each :matrix row one per column, and that every number is "
-                                            "an exact rational such as 3 or 3/2.")))))
+                                       (if (= :lp-certificate/unknown-key (:error/category (ex-data e)))
+                                         unknown-key-check
+                                         (str "Check that :plan has one entry per column (:margins), :prices one per row "
+                                              "(:capacities), each :matrix row one per column, and that every number is "
+                                              "an exact rational such as 3 or 3/2."))))))
               env (load-environment (:checkpoint opts default-checkpoint))
               data (try (view-data env instance certificate)
                         (catch Exception e

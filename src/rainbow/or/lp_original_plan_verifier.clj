@@ -33,6 +33,22 @@
 (defn- table? [table n m]
   (and (vector? table) (= m (count table)) (every? #(numeric-vector? % n) table)))
 
+(def ^:private lp-fields
+  #{:matrix :capacities :margins :plan :prices :sense :equalities :equality-prices})
+
+(defn- refuse-misspelt!
+  "B-20261104-1: a key of the original or actual table that looks like a misspelling
+  of an LP field (:sence, :equality) is refused, naming the nearest field; other
+  extra keys stay metadata outside the request projection."
+  [original actual]
+  (when-let [{:keys [key nearest message]}
+             (or (when (map? original) (lp/misspelt-key original lp-fields "original key"))
+                 (when (map? actual) (lp/misspelt-key actual lp-fields "actual key"))
+                 (when (and (map? original) (sequential? (:equalities original)))
+                   (some (fn [[i e]] (when (map? e) (lp/misspelt-key e lp/equality-keys "key" (str "original equality " i))))
+                         (map-indexed vector (:equalities original)))))]
+    (throw (ex-info message {:error/category :lp-original-plan/unknown-key :key key :nearest nearest :message message}))))
+
 (defn- validate! [original actual report proofs options]
   (when-not (and (map? options) (every? #{:claim :reductions :epsilon} (keys options))
                  (contains? claims (get options :claim :feasible-report))
@@ -46,6 +62,7 @@
   (let [required (:obligations (get claims (get options :claim :feasible-report)))]
     (when-not (and (map? proofs) (= (set required) (set (keys proofs))))
       (refuse! :lp-original-plan/evidence-shape "Exact claim-specific proof coverage is required")))
+  (refuse-misspelt! original actual)
   ;; Type/size checks precede both literal encoding and any proof processing.
   (when-not (and (map? original) (map? actual) (map? report)
                  (vector? (:margins original)) (vector? (:matrix original))
@@ -129,7 +146,7 @@
         x (mapping (:plan original)) PX (feasible x) X (dot (:margins original) x)
         [A B G] (mapv literal ((juxt :achieved :bound :gap) report))
         minimum? (= :minimize (:sense original))
-        SE (literal (if minimum? (- (:bound report)) (:bound report)))
+        SE (literal (if minimum? (-' (:bound report)) (:bound report)))
         cb [['candidate (f/arrow lp/nat lp/signed)]]
         fb (conj cb ['original-feasible OP])
         targets
@@ -209,6 +226,7 @@
                           (= :epsilon-plan claim) (assoc :epsilon (:epsilon options)))]
              (assoc result :audit/id (canonical/content-id (assoc result :schema schema)))))))
      (catch clojure.lang.ExceptionInfo e
-       {:status :refused :error/category (or (:error/category (ex-data e)) :lp-original-plan/check-exception)})
+       (merge {:status :refused :error/category (or (:error/category (ex-data e)) :lp-original-plan/check-exception)}
+              (select-keys (ex-data e) [:message :key :nearest])))
      (catch IllegalArgumentException _
        {:status :refused :error/category :lp-original-plan/malformed-term}))))

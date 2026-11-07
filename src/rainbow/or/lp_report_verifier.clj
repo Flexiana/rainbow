@@ -48,14 +48,29 @@
          (every? #(and (map? %) (numeric-vector? (:row %) n)
                        (bounded-exact? (:value %))) eqs))))
 
+(defn- refuse-misspelt!
+  "B-20261104-1: a key that looks like a misspelling of an instance or report field
+  (:sence, :equality) is refused, naming the nearest field; other extra keys stay
+  metadata outside the verified projection."
+  [instance report]
+  (when-let [{:keys [key nearest message]}
+             (or (when (map? instance) (lp/misspelt-key instance (set instance-fields) "instance key"))
+                 (when (map? report) (lp/misspelt-key report (set report-fields) "report key"))
+                 (when (sequential? (:equalities instance))
+                   (some (fn [[i e]] (when (map? e) (lp/misspelt-key e lp/equality-keys "key" (str "equality " i))))
+                         (map-indexed vector (:equalities instance)))))]
+    (throw (ex-info message {:error/category :lp-report/unknown-key :key key :nearest nearest :message message}))))
+
 (defn- fail-closed
-  "Runs `check`, reporting a refusal or a malformed term as :refused."
+  "Runs `check`, reporting a refusal or a malformed term as :refused. An unknown-key
+  refusal also carries its :message, :key and :nearest."
   [check]
   (try
     (check)
     (catch clojure.lang.ExceptionInfo e
-      {:status :refused :error/category (or (:error/category (ex-data e))
-                                            :lp-report/check-exception)})
+      (merge {:status :refused :error/category (or (:error/category (ex-data e))
+                                                   :lp-report/check-exception)}
+             (select-keys (ex-data e) [:message :key :nearest])))
     (catch IllegalArgumentException _
       {:status :refused :error/category :lp-report/malformed-term})))
 
@@ -63,6 +78,7 @@
   (when-not (and (map? instance) (map? report) (map? proofs)
                  (= (set required-obligations) (set (keys proofs))))
     (refuse! :lp-report/evidence-shape "Exactly four named proof values are required"))
+  (refuse-misspelt! instance report)
   (validate-budget! reductions)
   (let [sense (:sense instance)]
     (when-not
@@ -140,7 +156,7 @@
         {:keys [b c x y rows cols row-activity dual-price zero-on objective]}
         (#'lp/instance-terms standard)
         bound (#'lp/signed-literal (if (= :minimize (:sense instance))
-                                     (- reported-bound) reported-bound))]
+                                     (-' reported-bound) reported-bound))]
     {:primal-feasibility (all-at-most (row-activity x) b rows)
      :primal-nonnegative (all-at-most (zero-on) x cols)
      :dual-feasibility   (all-at-most c dual-price cols)
@@ -212,6 +228,7 @@
               (app 'signed/at-most lower-term (objective 'candidate)))))
 
 (defn- validate-minimization! [instance lower reductions]
+  (refuse-misspelt! instance nil)
   (when-not (and (map? instance) (= :minimize (:sense instance)))
     (refuse! :lp-minimization/wrong-sense "A minimization instance is required"))
   (validate-budget! reductions)

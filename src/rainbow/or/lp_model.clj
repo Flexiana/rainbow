@@ -77,12 +77,32 @@
           :when (not (known n))]
       {:resource (:name r) :unknown-activity n})))
 
+(def ^:private description-keys #{:activities :resources :plan :prices})
+(def ^:private activity-keys #{:name :margin})
+(def ^:private resource-keys #{:name :capacity :consumption})
+
+(defn- unknown-keys
+  "B-20261104-1: a key the derivation does not read (a misspelt :plan, :margin or
+  :consumption) would be dropped, leaving a zero plan, a missing margin or a zero
+  column. Each is {:key :nearest :message}."
+  [{:keys [activities resources] :as description}]
+  (let [entries (fn [xs label known]
+                  (when (sequential? xs)
+                    (keep (fn [[i x]] (when (map? x) (certificate/unknown-key x known "key" (str label " " i))))
+                          (map-indexed vector xs))))]
+    (vec (concat (when (map? description)
+                   (some-> (certificate/unknown-key description description-keys "description key") vector))
+                 (entries activities "activity" activity-keys)
+                 (entries resources "resource" resource-keys)))))
+
 (defn check-description
   "Structural faults a derivation would otherwise absorb without complaint."
   [{:keys [activities resources plan prices] :as description}]
   (let [known (set (activity-names description))
-        stray (undeclared-activities description)]
+        stray (undeclared-activities description)
+        unknown (unknown-keys description)]
     (cond-> []
+      (seq unknown) (conj {:fault :unknown-key :detail unknown})
       (empty? activities) (conj {:fault :no-activities})
       (empty? resources) (conj {:fault :no-resources})
       (seq stray) (conj {:fault :consumption-names-unknown-activity :detail (vec stray)})
@@ -111,7 +131,9 @@
        {:status :rejected
         :error/category :lp-model/malformed-description
         :message (str "The description has faults that would silently change the "
-                      "derived instance: " (pr-str (mapv :fault faults)))
+                      "derived instance: " (pr-str (mapv :fault faults))
+                      (apply str (for [{:keys [message]} (:detail (first (filter #(= :unknown-key (:fault %)) faults)))]
+                                   (str " " message))))
         :faults faults}
        (let [instance (derive-instance description)
              result (certificate/bound checked-environment instance options)]

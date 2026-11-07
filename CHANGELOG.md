@@ -3,6 +3,49 @@
 All notable changes to Rainbow's open core. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.4] - 2026-11-03
+
+Two fixes to `lein lp-view` and the LP certificate readers: the viewer still threw on numbers beyond
+a Java `long` although the 1.5.3 entry said it no longer did, and a misspelt instance key was ignored
+without a word. No kernel change; the trusted base stays at 1,706 lines.
+
+### Fixed
+- **`lein lp-view` threw on numbers beyond a Java `long` (B-20261103-1).** The 1.5.3 entry for
+  B-20261102-1 said `certify`, `bound` and `lein lp-view` no longer throw on such numbers. That was
+  true of `certify` and `bound`, but the viewer computes its own step-by-step values (slacks, reduced
+  costs, complementarity products, the gap), and those still used overflow-checked arithmetic. So
+  `lein lp-view` printed `FAIL lp-view ... -- long overflow` for a -2^63 margin or matrix
+  coefficient. That arithmetic is now exact as well. Such an instance can still be refused by the
+  cost estimate as predicted to exceed the reduction budget; that is a refusal, not a crash, and it
+  is reported as `certify: rejected`.
+- The LP report verifiers negated a minimization report's bound with overflow-checked arithmetic
+  too; that is exact now. A search of every LP code path for the same pattern found no other case.
+- **`lein lp-view` ignored a key it did not know (B-20261104-1).** A misspelt key was dropped without
+  a word, so `:sence :minimize` certified the plan for the maximization problem (`certified 6`), and
+  `:equality` for `:equalities` dropped the equality row, so plan [0 0], which breaks x1 + x2 = 10,
+  was certified optimal (`certified 0`); `lein lp-view`, `certify`, `bound`, `preflight` and the LP
+  model now refuse such a key, and the LP report verifiers refuse one that looks like a misspelt
+  field, each naming the key and the nearest known one
+  (`unknown instance key :sence; did you mean :sense?`).
+
+### Verified
+- Generated from internal ffdbdd02 (af355e82 plus the B-20261104-1 fix). Every store id is the
+  SHA-256 of its declaration (6,309 of 6,309; Pro 6,323 of 6,323), the same declarations as 1.5.3.
+- `lein reproduce --all` in this repository: 53 of 53 rebuilt checkpoints match their recorded
+  content ids. The four milestones that need the Mathlib catalog were not rebuilt.
+- In this repository, the 32 test namespaces that load the LP certificate checker, its viewer or the
+  changed documentation passed (152 tests, 1,915 assertions), and the 3 further namespaces that load
+  the LP report verifiers, with `rainbow.or.lp-model-test`, passed on the final tree (21 tests, 145
+  assertions), all with 0 failures and 0 errors. In Pro, the 173 that load the checker passed: 556
+  tests, 5,361 assertions, 0 failures.
+- The new tests `rainbow.or.lp-unknown-keys-test` and `rainbow.or.lp-verifier-unknown-keys-test`
+  fail without the B-20261104-1 fix and pass with it; with the fix, `lein lp-view` on an instance
+  with `:sence` or `:equality` prints one FAIL line naming the key and writes nothing.
+- The new test `the-viewer-computes-its-steps-beyond-a-long` in `rainbow.view-lp-test` fails with
+  `long overflow` on the 1.5.3 viewer. `lein lp-view` on a -2^63 margin now writes the page and
+  reports the cost-estimate refusal instead of failing.
+- No kernel change: the trusted base stays at 1,706 lines.
+
 ## [1.5.3] - 2026-11-02
 
 A fix to the LP certificate checker, which threw on valid certificates with numbers beyond a Java

@@ -22,7 +22,8 @@
   Nothing here is trusted. This namespace only BUILDS proof data; the guarantee
   comes from `rainbow.kernel` checking it, and `certify` reports the axiom
   closure so a reader can see the proof rests on nothing."
-  (:require [rainbow.canonical :as canonical]
+  (:require [clojure.string :as string]
+            [rainbow.canonical :as canonical]
             [rainbow.environment :as environment]
             [rainbow.kernel :as kernel]
             [rainbow.math.logic.function :as function]
@@ -246,6 +247,95 @@
 
 (defn- minimizing? [instance] (= :minimize (:sense instance)))
 
+;; ---- keys nothing here reads --------------------------------------------------
+;;
+;; B-20261104-1: every reader below takes the fields it knows and ignores the rest,
+;; so a misspelt optional key changed the LP that was checked without a word:
+;; `:sence :minimize` certified the plan for MAXIMIZE, and `:equality` for
+;; :equalities dropped the equality row. A key outside these sets is refused,
+;; naming the nearest known key.
+
+(def instance-keys
+  "The keys of an LP instance: :matrix :capacities :margins, optionally :sense and :equalities."
+  #{:matrix :capacities :margins :sense :equalities})
+
+(def certificate-keys
+  "The keys of an LP certificate: :plan :prices, and :equality-prices when there are equalities."
+  #{:plan :prices :equality-prices})
+
+(def equality-keys "The keys of one entry of :equalities." #{:row :value})
+
+(defn- key-name [k] (if (or (keyword? k) (symbol? k)) (name k) (str k)))
+
+(defn- edit-distance [^String a ^String b]
+  (let [n (count b)]
+    (peek (reduce (fn [previous i]
+                    (reduce (fn [row j]
+                              (conj row (min (inc (peek row)) (inc (previous (inc j)))
+                                             (+ (previous j) (if (= (.charAt a i) (.charAt b j)) 0 1)))))
+                            [(inc i)] (range n)))
+                  (vec (range (inc n))) (range (count a))))))
+
+(defn nearest-key
+  "The key of `known` whose name is closest to the name of `k` (edit distance, ties
+  broken alphabetically), or nil when `known` is empty."
+  [k known]
+  (let [s (key-name k)]
+    (first (sort-by (fn [c] [(edit-distance s (key-name c)) (key-name c)]) known))))
+
+(defn misspelt-key?
+  "True when `k` is not in `known` but is within a few edits of a known key: at most
+  two fifths of the longer name, and at least one. Used where a map may carry
+  metadata that is deliberately left out (the LP report verifiers), so that only a
+  key that looks like a misspelling is refused there."
+  [k known]
+  (boolean (when-let [c (and (not (contains? known k)) (nearest-key k known))]
+             (<= (edit-distance (key-name k) (key-name c))
+                 (max 1 (long (* 2/5 (max (count (key-name k)) (count (key-name c))))))))))
+
+(defn unknown-key
+  "nil when every key of the map `m` is in `known`; otherwise {:key k :nearest c :message s}
+  for the first unknown key k (in printed order), c the nearest known key. `what`
+  names the map in the message (\"instance key\", \"key\")."
+  ([m known what] (unknown-key m known what nil))
+  ([m known what where]
+   (when-let [k (first (sort-by pr-str (remove #(contains? known %) (keys m))))]
+     (let [c (nearest-key k known)]
+       {:key k :nearest c
+        :message (str "unknown " what " " (pr-str k) (when where (str " in " where))
+                      "; did you mean " (pr-str c) "?")}))))
+
+(defn misspelt-key
+  "Like unknown-key, but only for a key that looks like a misspelling of a known one
+  (misspelt-key?): for maps that may carry metadata nothing reads."
+  ([m known what] (misspelt-key m known what nil))
+  ([m known what where]
+   (unknown-key (select-keys m (filter #(or (contains? known %) (misspelt-key? % known)) (keys m)))
+                known what where)))
+
+(defn- unknown-key-refusal
+  "The :lp-certificate/unknown-key refusal for the first unknown key of the
+  instance (merged with its certificate) or of one of its equalities, or nil."
+  [instance]
+  (let [known (into instance-keys certificate-keys)
+        refuse (fn [{:keys [key nearest message]} field]
+                 {:status :rejected :error/category :lp-certificate/unknown-key :field field
+                  :message (str message " The keys are " (string/join " " (map pr-str (sort known)))
+                                ", and {:row :value} in each equality; a key nothing reads would change the LP that is checked.")
+                  :key key :nearest nearest})]
+    (or (some-> (unknown-key instance known "key") (refuse :instance))
+        (when (sequential? (:equalities instance))
+          (some (fn [[i e]] (when (map? e) (some-> (unknown-key e equality-keys "key" (str "equality " i)) (refuse :equalities))))
+                (map-indexed vector (:equalities instance)))))))
+
+(defn- refuse-unknown-keys!
+  "Throws the unknown-key refusal as an ex-info (for the readers that return data
+  rather than a refusal: standard-form, preflight)."
+  [instance]
+  (when (map? instance)
+    (when-let [r (unknown-key-refusal instance)]
+      (throw (ex-info (:message r) (dissoc r :status))))))
+
 ;; An EQUALITY row a . x = v is the pair a . x <= v and (-a) . x <= -v, and its
 ;; dual price is FREE rather than nonnegative. Splitting the free price p into
 ;; max(p,0) and max(-p,0) gives the two nonnegative prices the theorems require
@@ -275,8 +365,10 @@
             (dissoc :equalities :equality-prices))))))
 
 (defn- standard-form
-  "The maximization instance over `<=` rows that the theorems are proved about."
+  "The maximization instance over `<=` rows that the theorems are proved about.
+  Throws :lp-certificate/unknown-key for a key no reader knows (B-20261104-1)."
   [instance]
+  (refuse-unknown-keys! instance)
   (let [expanded (expand-equalities instance)]
     (if (minimizing? expanded)
       (update expanded :margins #(mapv -' %))
@@ -805,19 +897,24 @@
   With m = (count :capacities) rows and n = (count :margins) columns: :matrix has m
   rows of n entries, :plan n entries, :prices m entries, each of :equalities is
   {:row <n entries> :value v} with one :equality-prices entry each, :sense is
-  absent, :maximize or :minimize, and every number is an exact rational. The
-  refusal names the field (:field), with :expected and :actual for a length, or the
-  offending :entry for a value. Costs no kernel work."
+  absent, :maximize or :minimize, every number is an exact rational, and there is no
+  other key (B-20261104-1: a misspelt :sense or :equalities was ignored). The
+  refusal names the field (:field), with :expected and :actual for a length, the
+  offending :entry for a value, or the unknown :key and the :nearest known one.
+  Costs no kernel work."
   [instance]
   (if-not (map? instance)
     (refusal :lp-certificate/shape-mismatch :instance
              (str "An LP instance is a map {:matrix :capacities :margins :plan :prices}, not "
                   (pr-str (type instance)) "."))
     (let [{:keys [matrix capacities margins sense equalities equality-prices]} instance
+          ;; B-20261104-1: a misspelt key was ignored, changing the LP that was checked
+          unknown (unknown-key-refusal instance)
           vector-fields [:matrix :capacities :margins :plan :prices :equalities :equality-prices]
           m (count capacities)
           n (count margins)]
       (or
+       unknown
        (some (fn [field]
                (let [value (get instance field)]
                  (when-not (or (nil? value) (sequential? value))

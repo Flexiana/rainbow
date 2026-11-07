@@ -114,3 +114,22 @@
       (is (= :rejected (:status result)))
       (is (= :lp-model/malformed-description (:error/category result)))
       (is (= [:consumption-names-unknown-activity] (mapv :fault (:faults result)))))))
+
+(deftest a-key-the-derivation-does-not-read-is-a-fault
+  ;; B-20261104-1: a misspelt :plan, :margin or :consumption was dropped by derive-instance, leaving a
+  ;; zero plan, a missing margin or a zero column
+  (doseq [[label description detail]
+          [["misspelt :plan" (-> order-acceptance-description (dissoc :plan) (assoc :plna {"order-A" 1}))
+            "unknown description key :plna; did you mean :plan?"]
+           ["misspelt :margin" (assoc-in order-acceptance-description [:activities 1] {:name "order-B" :margn 6})
+            "unknown key :margn in activity 1; did you mean :margin?"]
+           ["misspelt :consumption" (update-in order-acceptance-description [:resources 0] #(-> % (dissoc :consumption) (assoc :consumtion {"order-A" 4})))
+            "unknown key :consumtion in resource 0; did you mean :consumption?"]]]
+    (testing label
+      (let [faults (model/check-description description)
+            result (model/bound-described nil description {:alias 'optimization/unknown-key-described})]
+        (is (= [:unknown-key] (mapv :fault faults)))
+        (is (= :lp-model/malformed-description (:error/category result)))
+        (is (string/includes? (:message result) detail) (:message result)))))
+  (testing "control: the description spelt right has no fault"
+    (is (= [] (model/check-description order-acceptance-description)))))
