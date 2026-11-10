@@ -1,7 +1,8 @@
 (ns rainbow.view
   "Static views of checked data for auditors. `lein explore` writes the Proof Explorer: a directory
   with index.html and data.json (dependency graph, proof trees, axioms, kernel-computed example
-  values), for a checkpoint or a proof bundle and a set of root theorems.
+  values), for a checkpoint or a proof bundle and a set of root theorems. --modules applies to a
+  checkpoint; a bundle installs the base modules it records, and another --modules list is refused.
 
       lein explore <checkpoint.edn.gz | bundle.edn> [out-dir] [--roots a,b] [--modules ns,..]
                    [--lean results.edn] [--loop proofs.edn] [--loop-report report.edn] [--tree-cap n] [--offline]
@@ -36,7 +37,15 @@
 
 (defn json
   "JSON text (nil map values left out; ratios as text such as \"3/2\"). <, > and & are escaped, so
-  the text can sit inside an HTML script element."
+  the text can sit inside an HTML script element.
+
+  x is nil, a boolean, a number, a keyword (written as its name, without the colon), a string, a
+  map (keyword keys written by name) or another collection (a JSON array); anything else is
+  written as its str. Returns the JSON as a string.
+
+  Example:
+    (view/json {:a 1 :b nil :c 3/2})
+    ;; => \"{\\\"a\\\":1,\\\"c\\\":\\\"3/2\\\"}\""
   [x]
   (cond (nil? x) "null" (boolean? x) (str x)
         (ratio? x) (json-string x)
@@ -56,7 +65,15 @@
 
 (defn page
   "The HTML of a template with `data` inline. With offline?, each pinned script is replaced by its
-  vendored copy and web fonts are dropped (system fonts), so the page needs no network at all."
+  vendored copy and web fonts are dropped (system fonts), so the page needs no network at all.
+
+  template is the HTML text; its /*RAINBOW-DATA*/ marker is replaced by (json data). Returns the
+  page as a string. With offline? a vendored script that is missing throws, and one that holds a
+  closing script tag fails an assertion.
+
+  Example:
+    (view/page \"<script>/*RAINBOW-DATA*/</script>\" {:a 1} false)
+    ;; => \"<script>{\\\"a\\\":1}</script>\""
   [template data offline?]
   (let [html (string/replace template "/*RAINBOW-DATA*/" (json data))]
     (if-not offline?
@@ -70,12 +87,23 @@
           (string/replace #"<link [^>]*fonts\.(googleapis|gstatic)\.com[^>]*>\n?" "")))))
 
 (defn write-page!
-  "Writes dir/index.html and dir/<json-name>; returns the directory."
+  "Writes dir/index.html and dir/<json-name>; returns the directory. The template and (offline) the
+  vendored scripts are read before anything is written, so when one is missing nothing is written,
+  not even the directory (B-20261102-18).
+
+  dir is the output directory, template-path the HTML template file, json-name the name of the
+  JSON file, data the page's data (written with json, and inline in the page by page), offline?
+  as for page. A template or script that cannot be read throws before anything is written.
+
+  Example:
+    (view/write-page! \"explorer\" \"scripts/proof-explorer.html\" \"data.json\" {:nodes []} false)
+    ;; => \"explorer\""
   [dir template-path json-name data offline?]
-  (.mkdirs (io/file dir))
-  (spit (io/file dir json-name) (json data))
-  (spit (io/file dir "index.html") (page (slurp template-path) data offline?))
-  dir)
+  (let [html (page (slurp template-path) data offline?)]
+    (.mkdirs (io/file dir))
+    (spit (io/file dir json-name) (json data))
+    (spit (io/file dir "index.html") html)
+    dir))
 
 ;; ---------------------------------------------------------------- what to show
 
@@ -97,7 +125,16 @@
 
 (defn install-modules
   "Installs each module (a namespace with extend-environment) in order, as bundles record them.
-  Refuses, naming the module, when it cannot be loaded or is not a proof module."
+  Refuses, naming the module, when it cannot be loaded or is not a proof module.
+
+  modules are namespace names (symbols or strings). Returns the environment after every module's
+  extend-environment. A refusal is a thrown ex-info with :error/category :view/refused,
+  :explore/what \"module <name>\" and :explore/check (what to do next).
+
+  Example:
+    (view/install-modules env '[rainbow.render])
+    ;; => throws ex-info \"not a proof module: it defines no extend-environment\"
+    ;;    {:error/category :view/refused :explore/what \"module rainbow.render\" ...}"
   [env modules]
   (reduce (fn [env m]
             (let [s (symbol (str m)) what (str "module " m)]
@@ -183,24 +220,49 @@
 
 (defn- install-loop-proofs
   "Proofs from a proving-loop record [{:alias :how :proved {:type :proof}}], each added by the kernel
-  unless the environment already has that alias."
+  unless the environment already has that alias. Returns {:env :installed}, :installed being the
+  records whose proof the kernel added: a skipped record names a declaration the loop did not add."
   [env entries]
-  (reduce (fn [env {:keys [alias proved]}]
-            (if (environment/resolve-id env alias) env
+  (reduce (fn [{:keys [env] :as acc} {:keys [alias proved] :as entry}]
+            (if (environment/resolve-id env alias) acc
                 (let [{:keys [type proof]} proved
                       r (kernel/add-declaration env {:rainbow/kind :theorem :rainbow/aliases #{alias} :rainbow/universes []
                                                      :rainbow/type type :rainbow/value proof :rainbow/transparency :opaque
                                                      :rainbow/dependencies (into (term/constants type) (term/constants proof))
                                                      :rainbow/provenance {:origin :native :producer :proving-loop}
                                                      :rainbow/schema-version 1})]
-                  (if (= :accepted (:status r)) (:environment r)
+                  (if (= :accepted (:status r)) {:env (:environment r) :installed (conj (:installed acc) entry)}
                       (refuse! (str "the kernel rejected loop proof " alias) "--loop"
                                "Check that the --loop file is the proving loop's record for this checkpoint and modules.")))))
-          env entries))
+          {:env env :installed []} entries))
+
+(defn- shown-path
+  "How the page names a source file: relative to the Rainbow directory (the working directory) when
+  the file is inside it, else by its file name alone. The page is meant to be shared, so it does not
+  show the author's home directory or layout (B-20261105-10)."
+  [path]
+  (let [^java.nio.file.Path root (.normalize (.toAbsolutePath (.toPath (io/file ""))))
+        ^java.nio.file.Path p (.normalize (.toAbsolutePath (.toPath (io/file (str path)))))]
+    (str (if (.startsWith p root) (.relativize root p) (or (.getFileName p) "")))))
 
 (defn load-source
-  "{:env :base-env :source :claims} for a checkpoint path (with modules installed) or a proof bundle.
-  A file that is missing or unreadable, or holds neither a bundle nor a checkpoint, is refused."
+  "{:env :base-env :source :claims :loop} for a checkpoint path (with modules installed) or a proof bundle;
+  :loop is the proving-loop records whose proof the kernel added here. A file that is missing or
+  unreadable, or holds neither a bundle nor a checkpoint, is refused. :source names the files as the
+  page shows them (shown-path), not as typed.
+
+  path names a checkpoint (.edn.gz, or a plain checkpoint map) or a proof bundle (EDN or binary);
+  :modules lists proof modules to install on a checkpoint (refused for a bundle unless it is the
+  bundle's own list); :loop is proving-loop records [{:alias :how :proved {:type :proof}}]. The
+  result also carries :kind (\"checkpoint\" or \"bundle\"), :checkpoint and :modules, and :source is
+  {:kind :path :checkpoint :modules} as strings, each path relative to the working directory when the
+  file is inside it, else its file name alone (:checkpoint is \"\" when there is none). A refusal is a thrown ex-info with
+  :error/category :view/refused (a bundle that does not replay, a loop proof the kernel rejects).
+
+  Example:
+    (view/load-source \"artifacts/ahof/d63-eligibility-traces/checkpoint.edn.gz\" {})
+    ;; => {:kind \"checkpoint\" :source {:kind \"checkpoint\" :path \"artifacts/ahof/d63-eligibility-traces/checkpoint.edn.gz\"
+    ;;     :checkpoint \"artifacts/ahof/d63-eligibility-traces/checkpoint.edn.gz\" :modules []} :loop [] ...}"
   [path {:keys [modules loop]}]
   (let [value (read-source path)
         gz? (string/ends-with? (str path) ".gz")
@@ -210,16 +272,26 @@
                     (refuse! (str "a proof bundle of schema " (pr-str v) ", which this version does not read (it reads "
                                   (string/join ", " (sort bundle-schemas)) ")")
                              (str path) "Use the Rainbow release that wrote the bundle, or a newer one."))
-                  (assoc (replay-bundle value) :kind "bundle"))
+                  (let [r (replay-bundle value)]
+                    ;; A bundle installs the base modules it records; --modules applies to a checkpoint
+                    ;; source, so a different list is refused rather than ignored (B-20261102-16).
+                    (when (and (seq modules) (not= (map str modules) (map str (:modules r))))
+                      (refuse! (str "a proof bundle installs the base modules it records ("
+                                    (or (not-empty (string/join ", " (map str (:modules r)))) "none") "), so --modules is not used")
+                               (str "--modules " (string/join "," modules))
+                               "Leave --modules out for a bundle. Use --modules with a checkpoint source."))
+                    (assoc r :kind "bundle")))
                 (or gz? (and (map? value) (or (contains? value :rainbow.checkpoint/schema-version)
                                               (contains? value :rainbow.checkpoint/id))))
                 (let [base (replayed path)] {:kind "checkpoint" :checkpoint path :modules modules :base-env base :env (install-modules base modules)})
                 :else
                 (refuse! (str "neither a proof bundle (no :rainbow.bundle/schema-version) nor a checkpoint (no :rainbow.checkpoint/id), but "
                               (cond (nil? value) "an empty file" (map? value) "a map without either key" :else (str "a " (.getSimpleName (class value)))))
-                         (str path) (str "Check that this is the file you meant: " source-check)))]
-    (assoc r :env (install-loop-proofs (:env r) loop)
-           :source {:kind (:kind r) :path (str path) :checkpoint (str (:checkpoint r)) :modules (mapv str (:modules r))})))
+                         (str path) (str "Check that this is the file you meant: " source-check)))
+        installed (install-loop-proofs (:env r) loop)]
+    (assoc r :env (:env installed) :loop (:installed installed)
+           :source {:kind (:kind r) :path (shown-path path) :checkpoint (if (:checkpoint r) (shown-path (:checkpoint r)) "")
+                    :modules (mapv str (:modules r))})))
 
 ;; ---------------------------------------------------------------- terms as text and as proof trees
 
@@ -400,7 +472,18 @@
   "The Proof Explorer's data for roots (declaration ids; default every theorem). Options: :lean (rows
   of a Lean cross-check, {:id :verdict :lean-axioms :rainbow-axioms :units :split-units}), :loop
   (proving-loop records {:alias :how}), :loop-report (search telemetry {:results [{:goal-id ..}]}),
-  :source and :base-env (provenance), :claims (a bundle's), :tree-cap (steps per proof tree)."
+  :source and :base-env (provenance), :claims (a bundle's), :tree-cap (steps per proof tree).
+
+  Returns a map ready for json: :roots and :landing (the first root), :nodes (one map per
+  declaration in the roots' dependency closure: :id :alias :kind :statement :axioms :deps :root
+  :proof :examples and the optional badge fields), :tour, :environment, :baseEnvironment, :names,
+  :source, :treeCap (default 600), :reductions (200000), and :lean, :loop and :claims when given.
+  Fails an assertion when a Lean row's axioms differ from the kernel's for that declaration.
+
+  Example:
+    ;; env holds the theorem fixture/add-two-unfolds, id its declaration id
+    (view/explorer-data env {:roots [id]})
+    ;; => {:roots [id] :landing id :treeCap 600 :reductions 200000 :nodes [...] ...}"
   [env {:keys [roots lean loop loop-report source base-env claims tree-cap] :or {tree-cap 600}}]
   (let [c (context env) decl #(environment/declaration env %)
         roots (vec (or (seq roots) (sort (for [[id d] (:rainbow.environment/declarations env) :when (= :theorem (:rainbow/kind d))] id))))
@@ -443,7 +526,15 @@
 ;; ---------------------------------------------------------------- command line
 
 (defn parse-args
-  "[positional ..] and {:flag value}; a flag in `switches` takes no value."
+  "[positional ..] and {:flag value}; a flag in `switches` takes no value.
+
+  args are command-line strings; switches is a set of flag strings such as #{\"--offline\"}, each
+  read as true. Any other argument starting with -- takes the next argument as its value (nil
+  when there is none). Returns [positional-vector options-map], option keys as keywords.
+
+  Example:
+    (view/parse-args [\"b.edn\" \"out\" \"--roots\" \"a,b\" \"--offline\"] #{\"--offline\"})
+    ;; => [[\"b.edn\" \"out\"] {:roots \"a,b\" :offline true}]"
   [args switches]
   (loop [[a & more :as args] args pos [] opts {}]
     (cond (empty? args) [pos opts]
@@ -468,12 +559,22 @@
 
 (defn explore!
   "Loads `path` (checkpoint or bundle) and writes the Proof Explorer to out-dir. Returns the data.
-  Throws an ex-info with :error/category :view/refused when an input is wrong (see run)."
+  Throws an ex-info with :error/category :view/refused when an input is wrong (see run).
+
+  The options are the command line's, as strings: :roots and :modules comma-separated, :lean
+  :loop :loop-report file paths, :tree-cap a whole number, :offline true or absent. Without
+  :roots the roots are a bundle's claims (every theorem, for a checkpoint). Writes out-dir/index.html and out-dir/data.json and
+  returns the explorer-data map.
+
+  Example:
+    ;; bundle.edn claims bundle/self-equal, a theorem the kernel re-checks
+    (view/explore! \"bundle.edn\" \"explorer\" {})
+    ;; => {:roots [id] :claims [{:alias \"bundle/self-equal\" :id id :resolved id :axioms [] :ok true}] ...}"
   [path out-dir {:keys [roots modules lean loop loop-report offline tree-cap]}]
   (let [loop (read-edn :loop loop)
         lean (read-edn :lean lean)
         loop-report (read-edn :loop-report loop-report)
-        {:keys [env base-env source claims]} (load-source path {:modules (csv modules) :loop loop})
+        {:keys [env base-env source claims] installed :loop} (load-source path {:modules (csv modules) :loop loop})
         roots (if roots
                 (for [a (csv roots)]
                   (or (environment/resolve-id env (symbol a))
@@ -482,7 +583,7 @@
                                     "a proof module adds needs that module in --modules."))))
                 (keep #(environment/resolve-id env %) (keys claims)))
         roots (doall roots)
-        data (explorer-data env {:roots roots :lean (if (map? lean) (:results lean) lean) :loop loop :loop-report loop-report
+        data (explorer-data env {:roots roots :lean (if (map? lean) (:results lean) lean) :loop installed :loop-report loop-report
                                  :source source :base-env base-env :claims claims :tree-cap (if tree-cap (parse-long tree-cap) 600)})]
     (try (write-page! out-dir "scripts/proof-explorer.html" "data.json" data offline)
          (catch Exception e
@@ -498,7 +599,14 @@
 (defn usage-problem
   "What is wrong with an explore command line, or nil: no source named, more than two positional
   arguments, an unknown option, an option without its value, or a --tree-cap that is not a positive
-  whole number."
+  whole number.
+
+  args are the command-line strings after `lein explore`. Returns the problem as a string, or nil
+  when the command line is usable.
+
+  Example:
+    (view/usage-problem [\"b.edn\" \"--tree-cap\" \"0\"])
+    ;; => \"--tree-cap needs a positive whole number, not 0\""
   [args]
   (let [[pos opts] (parse-args args #{"--offline"})]
     (cond (empty? pos) "name a checkpoint or proof bundle"
@@ -515,8 +623,19 @@
   "lein explore: writes the Proof Explorer; returns the exit code (0 written and every claim checked,
   1 a claim does not match its record or an input is refused, 2 a usage error). Every refusal (a
   missing or unreadable file, a file that is neither a bundle nor a checkpoint, a checkpoint that does
-  not replay, an unknown root or module) prints one `FAIL explore <what> -- <why> -- <what to check>`
-  line, and no page is written."
+  not replay, an unknown root or module, --modules with a bundle, which installs its own base
+  modules) prints one `FAIL explore <what> -- <why> -- <what to check>`
+  line, and no page is written.
+
+  args are the command-line strings: <source> [out-dir, default \"explorer\"] and the options of
+  usage-problem. On success it prints one `wrote <out-dir>/index.html and data.json: ...` line
+  and one `claim <alias> checked` (or `DOES NOT MATCH ITS RECORD`) line per bundle claim. A usage
+  error prints `explore: <problem>` (when a source is named) and the usage line.
+
+  Example:
+    (view/run [\"b.edn\" \"out\" \"extra\"])
+    ;; prints explore: more than a source and an output directory: b.edn out extra, then the usage line
+    ;; => 2"
   [args]
   (let [[[path out] opts] (parse-args args #{"--offline"})]
     (if-let [problem (usage-problem args)]
@@ -538,7 +657,21 @@
           (println "FAIL explore" path "--" (reason e) "-- Check the source file and the options; lein verify --bundle <file> checks a bundle on its own.")
           1)))))
 
-(defn -main [& args]
+(defn -main
+  "The `lein explore` command (`lein run -m rainbow.view`): runs run on the command-line arguments
+  and exits the JVM with its code, after shutting down the agent thread pools.
+
+  The arguments are <checkpoint.edn.gz | bundle.edn> [out-dir, default explorer] [--roots a,b]
+  [--modules ns,..] [--lean results.edn] [--loop proofs.edn] [--loop-report report.edn]
+  [--tree-cap n] [--offline]. It writes out-dir/index.html and out-dir/data.json and prints a
+  summary line, plus one line per bundle claim. Exit 0 when the page is written and every claim
+  checks, 1 when a claim does not match its record or an input is refused (one FAIL explore line,
+  nothing written), 2 on a usage error (the usage line). Never returns.
+
+  Example:
+    lein explore bundle.edn explorer
+    ;; => prints wrote explorer/index.html and data.json: ..., then claim bundle/self-equal checked; exit 0"
+  [& args]
   (let [code (run args)]
     (shutdown-agents)
     (System/exit code)))

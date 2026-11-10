@@ -648,7 +648,9 @@
    (fn [axioms dependency-id]
      (let [dependency (environment/declaration environment dependency-id)]
        (cond
-         (= :axiom (:rainbow/kind dependency)) (conj axioms dependency-id)
+         ;; an axiom's own type may mention axioms (stored in its :rainbow/axioms); a user depends on them too
+         ;; (B-20261109-3)
+         (= :axiom (:rainbow/kind dependency)) (into (conj axioms dependency-id) (:rainbow/axioms dependency))
          dependency (into axioms (:rainbow/axioms dependency))
          :else axioms)))
    #{}
@@ -1268,5 +1270,5 @@
   (when-let [id (environment/resolve-id environment id-or-alias)]
     (let [declaration (environment/declaration environment id)]
       (if (= :axiom (:rainbow/kind declaration))
-        #{id}
+        (conj (set (:rainbow/axioms declaration)) id)
         (:rainbow/axioms declaration)))))

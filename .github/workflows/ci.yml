@@ -1,5 +1,7 @@
 # The full suite takes hours (many tests replay large checkpoints through the kernel), so CI runs what a
-# visitor most needs to see hold: the kernel tests, the trusted-base pin, and the tour's theorems re-checked.
+# visitor most needs to see hold: the trusted-base pin, the kernel tests with every kernel soundness and
+# claim-integrity regression test (rainbow.ci-kernel-tests-test fails if one is left out), and the tour's
+# theorems re-checked. Each lein test step starts one JVM for at most five namespaces.
 name: ci
 on:
   push:
@@ -17,12 +19,16 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@13.0
         with:
           lein: latest
-      - name: Trusted base is 1,706 lines
-        run: test "$(cat src/rainbow/kernel.clj src/rainbow/term.clj src/rainbow/environment.clj src/rainbow/canonical.clj | wc -l)" -eq 1706
+      - name: Trusted base is 1,712 lines
+        run: test "$(cat src/rainbow/kernel.clj src/rainbow/term.clj src/rainbow/environment.clj src/rainbow/canonical.clj | wc -l)" -eq 1712
       - name: Suite runner failure controls
         run: python3 scripts/test-suite-runner.py
       - name: Kernel tests
-        run: lein test rainbow.kernel-test rainbow.inductive-identity-test
+        run: lein test rainbow.kernel-test rainbow.inductive-identity-test rainbow.data.inductive-test rainbow.level-equivalence-test rainbow.term-substitution-test
+      - name: Kernel soundness and claim-integrity regression tests
+        run: lein test rainbow.kernel-content-id-collision-test rainbow.kernel-field-universe-test rainbow.kernel-large-elimination-test rainbow.kernel-block-axioms-test rainbow.kernel-eta-capture-test rainbow.names-id-test
+      - name: Kernel against the frozen pre-optimization kernel, and the CI kernel test list
+        run: lein test rainbow.kernel-native-test rainbow.kernel-speedup-review-test rainbow.kernel-speedup-replay-test rainbow.canonical-encoding-test rainbow.ci-kernel-tests-test
       - name: Verifier and coverage guard regression tests
         run: lein test rainbow.main-test rainbow.checkpoint-cache-test rainbow.checkpoint-store-test rainbow.persistence-writer-test rainbow.module-test rainbow.coverage.guard-test rainbow.coverage.total-test
       - name: Re-check the tour's theorems

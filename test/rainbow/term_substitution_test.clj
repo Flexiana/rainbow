@@ -12,7 +12,10 @@
               :bound (let [i (second node)]
                        (if (>= i (+ cutoff depth))
                          (let [s (+ i delta)]
-                           (when (neg? s) (throw (ex-info "escaped" {:error/category :term/invalid-shift})))
+                           ;; B-20261109-2: a negative shift removes the binders at cutoff+depth and above;
+                           ;; an index landing below cutoff+depth was one of them, so it escapes (the old
+                           ;; reference refused only s < 0 and so pinned the eta capture).
+                           (when (< s (+ cutoff depth)) (throw (ex-info "escaped" {:error/category :term/invalid-shift})))
                            [:bound s])
                          node))
               :app [:app (walk (second node) depth) (walk (nth node 2) depth)]

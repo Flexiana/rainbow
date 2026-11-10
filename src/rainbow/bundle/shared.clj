@@ -69,7 +69,19 @@
     (update :rainbow/dependencies #(into (sorted-set) (map (partial constant-index enc)) %))))
 
 (defn encode
-  "The shared encoding of a plain (schema 1 or 2) proof bundle."
+  "The shared encoding of a plain (schema 1 or 2) proof bundle.
+
+  bundle is a plain bundle map, such as rainbow.main/proof-bundle returns. Returns it with
+  :rainbow.bundle/schema-version 3, :rainbow.bundle/payload-schema (the original 1 or 2),
+  :constants (each constant id once, in first-use order) and :terms (each distinct subterm once,
+  children before parents); every declaration's :rainbow/type and :rainbow/value become node
+  positions and its :rainbow/dependencies a sorted set of constant positions. Inductive-block
+  entries are kept as they are. Throws an ex-info for any other schema (\"only schema 1 and 2
+  bundles can be shared\") or for a value that is not a kernel term (\"not a kernel term\").
+
+  Example:
+    (shared/encode bundle)
+    ;; => {:rainbow.bundle/schema-version 3 :rainbow.bundle/payload-schema 1 :constants [\"sha256:...\" ...] :terms [...] :declarations [...] ...}"
   [bundle]
   (let [payload (:rainbow.bundle/schema-version bundle)
         _ (when-not (#{1 2} payload)
@@ -144,11 +156,31 @@
       (update :rainbow/dependencies #(if (coll? %) (into #{} (map constant) %)
                                          (refuse! ":rainbow/dependencies must be a collection" {}))))))
 
-(defn shared? [bundle]
+(defn shared?
+  "True when bundle, a bundle map, is in the shared encoding: its :rainbow.bundle/schema-version
+  is 3 (schema-version). False for a plain (schema 1 or 2) bundle or anything else. It checks
+  only the version; decode checks the rest.
+
+  Example:
+    (shared/shared? {:rainbow.bundle/schema-version 3})
+    ;; => true"
+  [bundle]
   (= schema-version (:rainbow.bundle/schema-version bundle)))
 
 (defn decode
-  "The plain bundle a shared bundle encodes. Refuses anything malformed."
+  "The plain bundle a shared bundle encodes. Refuses anything malformed.
+
+  bundle is a schema-3 map as encode returns it (or as read back from EDN). Returns the plain
+  bundle: :rainbow.bundle/schema-version set back to the payload schema, :constants, :terms and
+  :rainbow.bundle/payload-schema removed, every position replaced by its term or constant id.
+  A refusal (a payload schema other than 1 or 2, duplicate or non-string constants, a child
+  that is not an earlier node, a position out of range, an unknown node tag) throws an ex-info
+  whose message starts \"malformed shared bundle: \", with :error/category
+  :bundle/malformed-shared in its ex-data.
+
+  Example:
+    (= bundle (shared/decode (shared/encode bundle)))
+    ;; => true"
   [bundle]
   (let [payload (:rainbow.bundle/payload-schema bundle)
         constants (:constants bundle)]

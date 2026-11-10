@@ -5,15 +5,15 @@ This file lists that code. Everything not on this list is checked BY it: the
 mathematics, the tactics that build proofs, the proof search -- a bug anywhere
 else produces a rejected proof, never an accepted false one.
 
-## The kernel: 1,706 lines
+## The kernel: 1,712 lines
 
 | file | lines | role |
 |---|---|---|
-| `src/rainbow/kernel.clj` | 1272 | type checking, definitional equality, reduction, natural-number literals and the six native nat operations, inductive types and recursors, universe levels; refuses a content id that already names different content |
-| `src/rainbow/term.clj` | 320 | the term language: binders, substitution (skipping subterms with nothing to change), de Bruijn indices, universe-level equivalence |
+| `src/rainbow/kernel.clj` | 1274 | type checking, definitional equality, reduction, natural-number literals and the six native nat operations, inductive types and recursors, universe levels; refuses a content id that already names different content |
+| `src/rainbow/term.clj` | 324 | the term language: binders, substitution (skipping subterms with nothing to change), de Bruijn indices, universe-level equivalence |
 | `src/rainbow/environment.clj` | 48 | declarations stored by content id; name resolution |
 | `src/rainbow/canonical.clj` | 66 | canonical encoding and the content hash that names every declaration; refuses strings that are not well-formed UTF-16 |
-| **total** | **1706** | |
+| **total** | **1712** | |
 
 The size is pinned: a release test (`v1_release_test`) fails if these four files
 change length, so growth in the trusted base is always a visible, deliberate
@@ -32,6 +32,9 @@ unchanged full-normalisation comparison when that fails.
 1.5.2 grew it to 1,706 lines to make content ids name one declaration each (see the CHANGELOG):
 the canonical encoding refuses strings that are not well-formed UTF-16, and adding a declaration or
 an inductive type whose content id already names different content is refused.
+1.5.5 grew it to 1,712 lines with a soundness fix (see the CHANGELOG): a de Bruijn shift that
+removes binders refuses a variable bound by one of them, so eta contraction can no longer capture a
+variable; and an axiom whose type uses other axioms passes them on to the declarations that use it.
 
 The nested inductive-binder identity repair changes content IDs for affected
 blocks. Earlier kernels could conflate distinct field types and accept an
@@ -55,11 +58,21 @@ The kernel itself runs on, and so trusts:
   wrong tactic yields a rejected term.
 - **Elaboration** (`rainbow.elaborate`): it turns surface syntax into terms; the
   kernel checks the result.
-- **Checkpoints**: a checkpoint is a list of declarations, and loading one
-  re-checks every declaration, so a checkpoint whose declarations were altered
-  does not replay. Its names are not checked the same way: a checkpoint edited to
-  change what a name refers to can still replay, and only the printed names id
-  shows the change (CHANGELOG 1.4.4, A1).
+- **Checkpoints**: a checkpoint is a list of declarations, and replaying one
+  re-checks every declaration with the kernel. Replay refuses a declaration the
+  kernel rejects, a declaration missing from the store, and a checkpoint id or
+  environment id that differs from the one recorded in the file, which catches
+  an edit to the checkpoint or to a store entry that leaves the recorded ids as
+  they were. Those ids are not tamper evidence: anyone can recompute them. An
+  edit that rewrites them and keeps every declaration well typed replays: a
+  checkpoint with a declaration removed replays to a different environment id,
+  and one edited to change what a name refers to replays to the same
+  environment id with a different names id (CHANGELOG 1.4.4, A1). Such an edit
+  shows only as an environment id or names id that differs from the one a claim
+  cites. Within one process, `load-checkpoint` replays a file the first time it
+  is loaded and then reuses that result for the same path and last-modified
+  time, so a store entry changed in between is not seen; each `lein` command is
+  a new process.
 - **Axioms** are not hidden. A logical principle (for example a classical one)
   enters only as an explicit axiom declaration (`rainbow.math.profile`), and
   every theorem's axiom profile -- the axioms it transitively depends on -- is

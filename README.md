@@ -4,7 +4,7 @@
 
 **A theorem prover in Clojure that treats proofs as data.**
 
-Rainbow checks mathematics with a small dependent-type kernel — 1,706 lines you
+Rainbow checks mathematics with a small dependent-type kernel — 1,712 lines you
 can read in an afternoon — and stores everything it checks as plain, immutable,
 content-addressed EDN: terms, declarations, proofs, failures and their
 provenance. A proof is a value. You can store it, diff it, hash it, ship it and
@@ -43,7 +43,7 @@ Most "verified" claims fail in the same place: a theorem about a model, a
 program that allegedly implements the model, and nothing checking the link.
 Rainbow was built to be exact about that gap rather than to hide it.
 
-- **The trusted base is small and pinned.** Four files, 1,706 lines, and a
+- **The trusted base is small and pinned.** Four files, 1,712 lines, and a
   release test fails if they change length. Search, tactics, elaboration and
   checkpoint loading are all untrusted: they propose terms, the kernel decides.
   See [`doc/trusted-base.md`](doc/trusted-base.md).
@@ -78,6 +78,9 @@ lein verify <namespace> ...          # re-check a module's theorems, print their
 lein reproduce <milestone> ...       # rebuild a checkpoint from source, compare its content id
 lein verify --bundle [--reductions N] <file.edn> ...
                                      # re-check proofs made elsewhere (a proof bundle) with the kernel alone
+lein share-bundle [--binary|--plain] <in> <out>
+                                     # convert a bundle: shared EDN (default), the binary file, or plain trees
+lein show <alias> [module ...]       # print a theorem's statement for people
 lein reproduce --all                 # every reproducible milestone
 lein explore <checkpoint-or-bundle> [out-dir]
                                      # Proof Explorer: a static page of the proofs, their dependencies and axioms
@@ -86,6 +89,11 @@ lein lp-view <instance.edn> <certificate.edn> [out-dir]
 lein test                            # the whole suite (long; see below)
 scripts/run-suite-chunked.sh 5       # the suite in fresh-JVM chunks of 5 namespaces
 ```
+
+Run without arguments, `verify`, `reproduce`, `share-bundle`, `show`, `explore`
+and `lp-view` print their usage line and check nothing (exit code 2);
+`lein help <command>` and `lein <command> --help` say what the command does and
+print its usage.
 
 To try `verify --bundle` on proofs of your own, make a bundle with
 `rainbow.main/proof-bundle`; [`doc/bundles.md`](doc/bundles.md#making-a-bundle)
@@ -96,6 +104,13 @@ because many tests replay large checkpoints through the kernel. Run a single
 namespace with `lein test rainbow.math.rational.nnrat.ring-test`.
 
 **What a theorem claims:** [`doc/claims.md`](doc/claims.md).
+**Your first proof:** [`doc/first-proof.md`](doc/first-proof.md) proves three
+small theorems at the REPL with the proof search and tactics (`rainbow.repl`) and
+shares them as a bundle. **The two pages:** [`doc/explore.md`](doc/explore.md)
+(`lein explore`) and [`doc/lp-view.md`](doc/lp-view.md) (`lein lp-view`, with a
+sample instance and certificate in `doc/examples/`). **Proof bundles:**
+[`doc/bundles.md`](doc/bundles.md), including `share-bundle` and what the
+recipient needs.
 **Look around:** [`doc/tour.md`](doc/tour.md) walks through the kernel, a
 small theorem, a ring tactic, an algorithm proof and a milestone, in that
 order. [`doc/corpus.md`](doc/corpus.md) indexes every proof module by topic.
@@ -128,20 +143,22 @@ Clojure data. A module lists its specs in `theorem-specs`, declares the modules 
 builds on in `deps`, and installs its specs through the kernel, which type-checks
 each `:value` against its `:type`. The installed declaration is named by the hash
 of its content. [`doc/tour.md`](doc/tour.md) reads a module end to end;
-[`doc/modules.md`](doc/modules.md) explains the module format.
+[`doc/modules.md`](doc/modules.md) explains the module format. You need not
+write a `:value` by hand: [`doc/first-proof.md`](doc/first-proof.md) has the
+proof search and tactics build it, and the kernel checks what they build.
 
 ## What is in the box
 
 | | |
 |---|---|
-| `src/rainbow/{kernel,term,environment,canonical}.clj` | the trusted kernel, 1,706 lines |
+| `src/rainbow/{kernel,term,environment,canonical}.clj` | the trusted kernel, 1,712 lines |
 | `src/rainbow/math/` | foundations: nat, rationals, signed rationals, sums, finite types, sets, linear algebra, analysis |
 | `src/rainbow/algorithms/` | algorithm guarantees (`proofs/`) and the reference implementations they are about |
 | `src/rainbow/milestones/` | the drivers that built the corpus checkpoints, one per result |
 | `src/rainbow/history/` | the bootstrap chronology: the first direct-term corpus, the first tactic, the Lean round trip, the Mathlib experiments |
 | `src/rainbow/foreign/`, `foreign/lean/` | the Lean 4 bridge: export, import, a verified round trip |
 | `artifacts/` | checkpoints and reports; declarations stored once in `artifacts/store/` |
-| `doc/` | maturity levels, what a theorem claims, trusted base, module format, tour, corpus index |
+| `doc/` | maturity levels, what a theorem claims, trusted base, module format, tour, corpus index, a first proof, proof bundles, the two pages; samples in `doc/examples/` |
 
 ## Rainbow Pro
 

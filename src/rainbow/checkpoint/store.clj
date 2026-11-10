@@ -9,9 +9,20 @@
 
   Reading is unchanged for every caller: `expand` puts each declaration back
   before anything checks the value, so the checkpoint's own content id and the
-  kernel replay see exactly the value that was recorded. The store is not
-  trusted. A missing or altered entry yields a value whose content id does not
-  match, and the checkpoint is rejected as it would be for any other tampering."
+  kernel replay see the value that was recorded, as long as the store still
+  holds it. The store is not trusted, and `expand` does not check an entry
+  against its reference. A missing entry makes the read fail
+  (:day54/checkpoint-read-failed). An entry altered in the store alone changes
+  the expanded value, so its content id no longer matches the id recorded in
+  the checkpoint file (:day54/checkpoint-id-mismatch).
+
+  That id is not tamper evidence: anyone can recompute it. An edit to the
+  checkpoint file or the store that also rewrites the ids recorded in the file
+  and keeps every declaration well typed replays. The kernel re-checks each
+  declaration; it does not check which declarations were published or what the
+  names refer to (CHANGELOG 1.4.4, A1: a checkpoint whose aliases were swapped
+  replays to the same environment id). Such an edit shows only as an
+  environment id or names id that differs from the one a claim cites."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io])
   (:import (java.io PushbackReader)

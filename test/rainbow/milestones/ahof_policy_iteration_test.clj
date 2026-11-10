@@ -23,7 +23,7 @@
            (get-in report [:results :held-out])))
     (is (= {:after [2 2]} (get-in report [:results :transfer])))
     (is (= 9 (get-in report [:results :newly-solved-native-results])))
-    (is (= 1237 (get-in report [:checkpoint :exact-mathlib-mappings])))
+    (is (= 1236 (get-in report [:checkpoint :exact-mathlib-mappings])))
     (is (every? empty? (vals (:axiom-profiles report))))))
 
 (deftest d21-certificates-remain-kernel-checked

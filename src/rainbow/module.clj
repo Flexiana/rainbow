@@ -24,13 +24,27 @@
   (ns-resolve ns-sym var-sym))
 
 (defn deps
-  "The modules ns-sym declares it depends on."
+  "The modules ns-sym declares it depends on: requires the namespace ns-sym (a symbol) and returns
+  its `deps` var as a vector of namespace symbols, or [] when it defines no `deps`. Throws when the
+  namespace cannot be loaded.
+
+  Example:
+    (module/deps 'my.proofs)   ; my.proofs holds (def deps '[my.base my.lemmas])
+    ;; => [my.base my.lemmas]"
   [ns-sym]
   (vec (some-> (module-var ns-sym 'deps) deref)))
 
 (defn order
   "Every module reachable from roots, each once, each after all of its dependencies.
-  Throws on a dependency cycle, naming it."
+  Throws on a dependency cycle, naming it.
+
+  roots is a sequence of namespace symbols; dependencies are read with `deps`. Returns a vector of
+  namespace symbols, roots and siblings in the order listed. A cycle throws ex-info with message
+  \"module dependency cycle\" and data {:module m :path modules-being-visited}.
+
+  Example:
+    (module/order ['root])   ; root deps [left right], left and right deps [shared]
+    ;; => [shared left right root]"
   [roots]
   (loop [stack (mapv (fn [r] [r false]) (rseq (vec roots)))
          visiting #{}
@@ -48,13 +62,30 @@
       out)))
 
 (defn installed
-  "The modules an environment has installed through this namespace."
+  "The modules an environment has installed through this namespace.
+
+  Returns the set of namespace symbols recorded under :rainbow.module/installed by
+  `install-module`, or #{} when there are none.
+
+  Example:
+    (module/installed (environment/empty-environment))
+    ;; => #{}"
   [environment]
   (::installed environment #{}))
 
 (defn install-module
   "Installs ns-sym and its dependencies into environment, skipping modules the
-  environment already has."
+  environment already has.
+
+  Walks `order` of [ns-sym] and calls each module's `install` (or, for a module without one, its
+  `extend-environment`) on the environment so far. Returns the resulting environment with every
+  installed module added to :rainbow.module/installed. Throws ex-info when a module has neither
+  function, when an installer returns something other than a declaration environment
+  (:error/category :module/invalid-environment), and passes on whatever an installer throws.
+
+  Example:
+    (module/installed (module/install-module (environment/empty-environment) 'root))
+    ;; => #{shared left right root}   ; root deps [left right], left and right deps [shared]"
   [environment ns-sym]
   (reduce (fn [env n]
             (if (contains? (installed env) n)

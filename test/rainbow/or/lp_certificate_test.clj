@@ -386,11 +386,11 @@
 ;; a full end-to-end run -- not a focused one -- that caught the trusted-base
 ;; regression earlier in this work.
 ;;
-;; What they pin is the finding that fractional data, not size, is what puts an
-;; instance out of reach. The kernel's nnrat arithmetic never reduces to lowest
-;; terms, so summing n terms with denominator d yields d^n. Measured: at four
-;; terms, denominator 2 costs 32768x the integer magnitude and denominator 4
-;; costs on the order of 10^11x. Both are refused; neither is mis-certified.
+;; They were written when naturals were unary and fractional data, whose
+;; unreduced denominators grow as d^n, was what put an instance out of reach. With
+;; native nat literals the kernel's fuel no longer depends on magnitude at all
+;; (B-20261102-5), so what they pin now is that the estimate refuses only a budget
+;; the kernel cannot check the instance in, and never fractional data.
 
 (defn- box-instance
   "n boxed variables with a known exact optimum: take every capacity, and price
@@ -403,27 +403,47 @@
      :capacities u :margins c :plan u :prices c}))
 
 (deftest fractional-data-is-never-refused-on-a-prediction
-  ;; This test asserted the opposite until a probe showed the prediction was
+  ;; This test asserted the opposite until a probe showed the magnitude model was
   ;; wrong by three orders of magnitude on fractional data: a three-variable
-  ;; instance with denominator 2 estimates 3.3 BILLION and the kernel checks it
-  ;; in 151s. Refusing it withheld a certificate that was available. The model
-  ;; over-states fractional cost because it computes the UNREDUCED cross product,
-  ;; where a denominator d over n terms contributes d^n; the kernel does not pay
-  ;; that. So fractional instances go to the kernel, whatever the model thinks.
-  (testing "an instance the model calls hopeless is still checked, and passes"
-    (let [instance (box-instance 3 1 2)
-          estimate (lp/preflight instance 1000000)]
-      (is (= :over-budget (:verdict estimate))
-          "the model does predict this one is hopeless")
-      (let [result (lp/bound @base instance
-                             {:alias 'optimization/fractional-not-refused})]
-        (is (= :bounded (:status result))
-            "and the kernel checks it anyway, so it must not be refused"))))
-  (testing "integral data, where the model is calibrated, may still be refused"
-    (let [result (lp/bound @base (box-instance 4 32 1)
-                           {:alias 'optimization/integral-refused})]
-      (is (= :rejected (:status result)))
-      (is (= :lp-certificate/predicted-over-budget (:error/category result))))))
+  ;; instance with denominator 2 estimated 3.3 BILLION and the kernel checked it.
+  ;; Refusing it withheld a certificate that was available. The shape model
+  ;; (B-20261102-5) calls it :fits at the default budget; at a starved budget it
+  ;; calls it hopeless, and fractional data still goes to the kernel, which decides.
+  (testing "at the default budget the model admits it and the kernel checks it"
+    (let [instance (box-instance 3 1 2)]
+      (is (= :fits (:verdict (lp/preflight instance 1000000))))
+      (is (= :bounded (:status (lp/bound @base instance
+                                         {:alias 'optimization/fractional-not-refused}))))))
+  (testing "at a starved budget the model calls it hopeless, and the KERNEL refuses it"
+    (let [instance (box-instance 3 1 2)]
+      (is (= :over-budget (:verdict (lp/preflight instance 1))))
+      (let [result (lp/bound @base instance {:alias 'optimization/fractional-starved
+                                             :reductions 1})]
+        (is (= :rejected (:status result)))
+        (is (= :kernel/resource-limit (:kernel/category result))
+            "a kernel refusal, not :lp-certificate/predicted-over-budget")))))
+
+;; B-20261102-5: the magnitude model refused this integral instance at the default
+;; budget ("integral data, where the model is calibrated, may still be refused");
+;; the kernel checks it in about a quarter of a second, no counter spending more
+;; than 77 steps of fuel. What the estimate must still refuse is a budget the
+;; kernel cannot check it in, and the kernel must agree that it cannot.
+(deftest the-estimate-refuses-only-what-the-kernel-cannot-check
+  (let [instance (box-instance 4 32 1)]
+    (testing "admitted and certified at the default budget"
+      (is (= :fits (:verdict (lp/preflight instance 1000000))))
+      (is (= :bounded (:status (lp/bound @base instance {:alias 'optimization/integral-admitted})))))
+    (testing "refused on the estimate when the budget is far below what it needs"
+      (let [result (lp/bound @base instance {:alias 'optimization/integral-refused
+                                             :reductions 2})]
+        (is (= :rejected (:status result)))
+        (is (= :lp-certificate/predicted-over-budget (:error/category result)))))
+    (testing "and the kernel, asked directly at that budget, refuses it too"
+      (let [result (lp/bound @base instance {:alias 'optimization/integral-refused-kernel
+                                             :reductions 2
+                                             :preflight? false})]
+        (is (= :rejected (:status result)))
+        (is (= :kernel/resource-limit (:kernel/category result)))))))
 
 (deftest the-cost-model-agrees-with-the-kernel-on-instances-it-accepts
   (testing "an instance preflight calls :fits really does check"

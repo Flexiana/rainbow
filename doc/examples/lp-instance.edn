@@ -1,0 +1,9 @@
+{:title "Two products on one line"
+ :story "Products A and B share a line with 4 hours a day; at most 3 units of A sell. A earns 2 a unit and B loses 1."
+ :source "The sample instance shipped with Rainbow (doc/examples/lp-instance.edn); the numbers are made up."
+ :objective-label "margin"
+ :variables [{:name "x1" :label "units of product A"} {:name "x2" :label "units of product B"}]
+ :constraints ["line hours: x1 + x2 <= 4" "demand for A: x1 <= 3"]
+ :matrix [[1 1] [1 0]]
+ :capacities [4 3]
+ :margins [2 -1]}

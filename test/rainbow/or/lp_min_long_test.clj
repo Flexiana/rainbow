@@ -59,3 +59,18 @@
   (let [r (lp/certify @env (overflowing "an objective past 2^63") {:alias 'optimization/min-long-objective :preflight? false})]
     (is (= :certified (:status r)))
     (is (= 79228162514264337593543950336N (:objective r)))))
+
+;; B-20261102-5: the estimate charged every comparison by the MAGNITUDE of its cross products, as if
+;; naturals were unary. The kernel computes on [:nat n] literals natively (one step per operation, at
+;; any size), so these 1x1 certificates, which the kernel checks in milliseconds, were refused as
+;; :lp-certificate/predicted-over-budget by certify with the estimate on (its default).
+
+(deftest the-estimate-admits-what-the-kernel-checks-in-milliseconds
+  (doseq [[label instance] overflowing]
+    (testing label
+      (is (= :fits (:verdict (lp/preflight instance))))
+      (let [r (lp/certify @env instance {:alias (alias-for label "-admitted")})]
+        (is (= :certified (:status r)) (pr-str (dissoc r :environment))))))
+  (testing "the ledger's instance, {:plan [0] :prices [0]}, through bound as well"
+    (let [r (lp/bound @env (overflowing "a -2^63 margin") {:alias 'optimization/min-long-admitted-bound})]
+      (is (= :bounded (:status r)) (pr-str (dissoc r :environment))))))

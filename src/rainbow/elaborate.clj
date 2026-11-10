@@ -73,7 +73,20 @@
     :else
     (reject! :elaborate/unsupported-form "Unsupported surface value" {:form surface})))
 
-(defn type-expression [surface]
+(defn type-expression
+  "Elaborates a surface proposition (quoted data, no constants and no environment) into a core
+  term. Surface forms: Prop, [:sort level], a variable bound by an enclosing binder,
+  [:-> A B ...] (right-nested arrows) and [:forall [[name type] ...] body], where a binder may
+  carry a third element :explicit (the default) or :implicit. The result is not type-checked.
+  Returns {:status :elaborated :surface surface :term core-term :trace [...]}, or
+  {:status :rejected :error {:error/category ...} :message ...} with :elaborate/unknown-name,
+  :elaborate/arrow-arity, :elaborate/invalid-forall, :elaborate/invalid-sort or
+  :elaborate/unsupported-form.
+
+  Example:
+    (elaborate/type-expression [:forall [['A 'Prop]] [:-> 'A 'A]])
+    ;; => {:status :elaborated :term [:pi [:sort [:zero]] [:pi [:bound 0] [:bound 1] :explicit] :explicit] ...}"
+  [surface]
   (try
     {:status :elaborated
      :surface surface
@@ -199,7 +212,21 @@
               :else
               (reject! :elaborate/unsupported-form "Unsupported explicit term value" {:form surface}))))))))
 
-(defn core-expression [environment surface]
+(defn core-expression
+  "Elaborates an explicit surface term (quoted data) into a core term. Besides the forms of
+  type-expression (Prop, [:sort level], variables, [:-> ...], [:forall ...]) it accepts
+  [:fn [[name type] ...] body] (lambdas), [:app f a ...] (left-nested application),
+  [:let name type value body], [:nat n] literals and [:const alias levels], where a symbol alias
+  is resolved in ENVIRONMENT and a string id is used as given. Deep input does not grow the call
+  stack. The result is not type-checked. Returns {:status :elaborated :surface surface
+  :term core-term :trace [...]}, or {:status :rejected :error {:error/category ...} :message ...}
+  (categories as type-expression plus :elaborate/invalid-lambda, :elaborate/invalid-let,
+  :elaborate/invalid-literal, :elaborate/unknown-constant and :elaborate/application-arity).
+
+  Example:
+    (elaborate/core-expression {} [:fn [['A 'Prop]] [:-> 'A 'A 'A]])
+    ;; => {:status :elaborated :term [:lam [:sort [:zero]] [:pi [:bound 0] [:pi [:bound 1] [:bound 2] :explicit] :explicit] :explicit] ...}"
+  [environment surface]
   (try
     {:status :elaborated
      :surface surface

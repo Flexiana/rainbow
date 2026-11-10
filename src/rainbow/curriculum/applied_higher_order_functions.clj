@@ -233,6 +233,36 @@
               (assoc-in [:ahof-ledger/summary :outcomes] outcomes))]
       (assoc base :ahof-ledger/id (canonical/content-id base)))))
 
+(def evidence-id-excludes
+  "The paths in an AHoF milestone evidence packet that hold wall-clock measurements. The packet reports
+  them, but its :evidence/id is computed without them, so the same command on the same commit gives the
+  same id (B-20261104-4)."
+  [[:results :wall-time]
+   [:results :lemma-leverage :introduction-cost-ms]])
+
+(defn- without-path [value path]
+  (let [parent (butlast path)
+        k (last path)]
+    (cond
+      (not (contains? (get-in value parent) k)) value
+      (empty? parent) (dissoc value k)
+      :else (update-in value parent dissoc k))))
+
+(defn evidence-id
+  "The :evidence/id of an AHoF milestone evidence packet: the content id of the packet without its own
+  :evidence/id and without the wall-clock values at `evidence-id-excludes`. Everything else is hashed,
+  the packet's :evidence/id-excludes declaration included."
+  [packet]
+  (canonical/content-id
+   (reduce without-path (dissoc packet :evidence/id) evidence-id-excludes)))
+
+(defn with-evidence-id
+  "Adds to a milestone evidence packet :evidence/id-excludes (the timing paths the id does not cover, so
+  a reader of the report can see them) and its :evidence/id."
+  [base]
+  (let [packet (assoc base :evidence/id-excludes evidence-id-excludes)]
+    (assoc packet :evidence/id (evidence-id packet))))
+
 (defn write-credited-ledger! [path ledger]
   (io/make-parents path)
   (spit path (str (pr-str ledger) "\n"))

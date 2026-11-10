@@ -8,14 +8,30 @@
 
 (def schema-version 1)
 
-(defn checkpoint [state label]
+(defn checkpoint
+  "Wraps the proof STATE (an immutable value, so this copies nothing) under LABEL, so it can be
+  restored after trying other tactics. Returns {:rainbow/kind :proof-checkpoint
+  :checkpoint/schema-version 1 :checkpoint/label label :checkpoint/session-id id
+  :checkpoint/state state}.
+
+  Example:
+    (session/checkpoint state :after-intros)
+    ;; => {:rainbow/kind :proof-checkpoint :checkpoint/label :after-intros :checkpoint/state state ...}"
+  [state label]
   {:rainbow/kind :proof-checkpoint
    :checkpoint/schema-version schema-version
    :checkpoint/label label
    :checkpoint/session-id (:proof/session-id state)
    :checkpoint/state state})
 
-(defn restore [checkpoint]
+(defn restore
+  "The proof state stored in CHECKPOINT (a session/checkpoint result), exactly as it was saved;
+  nil when CHECKPOINT holds none.
+
+  Example:
+    (= state (session/restore (session/checkpoint state :after-intros)))
+    ;; => true"
+  [checkpoint]
   (:checkpoint/state checkpoint))
 
 (defn- partial-term? [value]
@@ -60,7 +76,20 @@
                            (proof/close-over-context context target term/pi-term)
                            universes))))))
 
-(defn validate-state [environment state]
+(defn validate-state
+  "Checks that STATE is a well-formed proof state for ENVIRONMENT before it is trusted (used when
+  a session is loaded): its kind and schema version, its :proof/session-id recomputed from the
+  root goal, root context, universes and ENVIRONMENT, a well-formed partial term whose holes match
+  the open goals one to one, unique goal ids, and every goal's context and target type-checking.
+  Returns {:status :valid :state state-with-environment}, or {:status :rejected :error
+  {:error/category ...}} with :session/not-proof-state, :session/state-schema,
+  :session/identity-mismatch, :session/malformed-partial-term, :session/hole-goal-mismatch,
+  :session/duplicate-goal-id or :session/invalid-goal.
+
+  Example:
+    (:status (session/validate-state env (:state (proof/start env target))))
+    ;; => :valid"
+  [environment state]
   (let [goals (:proof/goals state)
         goal-ids (mapv :goal/id goals)
         holes (vec (hole-ids (:proof/partial-term state)))
@@ -95,13 +124,30 @@
 
       :else {:status :valid :state (assoc state :proof/environment environment)})))
 
-(defn artifact [state]
+(defn artifact
+  "The serializable form of a proof session: {:rainbow.session/schema-version 1
+  :rainbow.session/environment environment-artifact :rainbow.session/state state}, where the
+  environment is replaced by its persistence artifact and removed from the state. session/save!
+  writes this value; session/replay-artifact reads it back.
+
+  Example:
+    (:rainbow.session/schema-version (session/artifact state))
+    ;; => 1"
+  [state]
   {:rainbow.session/schema-version schema-version
    :rainbow.session/environment (persistence/environment-artifact
                                  (:proof/environment state))
    :rainbow.session/state (dissoc state :proof/environment)})
 
-(defn save! [state path]
+(defn save!
+  "Writes the session/artifact of STATE as EDN to the file PATH (overwriting it). Returns
+  {:status :saved :path path-string :session-id id :goals open-goal-count}; an I/O error is
+  thrown, not returned.
+
+  Example:
+    (session/save! state \"/tmp/session.edn\")
+    ;; => {:status :saved :path \"/tmp/session.edn\" ...}"
+  [state path]
   (let [value (artifact state)]
     (spit path (str (pr-str value) "\n"))
     {:status :saved
@@ -109,7 +155,17 @@
      :session-id (:proof/session-id state)
      :goals (count (:proof/goals state))}))
 
-(defn replay-artifact [value]
+(defn replay-artifact
+  "Rebuilds a proof session from VALUE, a session/artifact map: checks the schema version,
+  replays the environment artifact through the kernel, then runs session/validate-state on the
+  stored state. Returns {:status :valid :state state}, or {:status :rejected :error
+  {:error/category ...}} with :session/artifact-schema, :session/environment-rejected (with
+  :cause) or a validate-state category.
+
+  Example:
+    (session/replay-artifact (assoc-in (session/artifact state) [:rainbow.session/state :proof/partial-term] [:hole \"not-a-goal\"]))
+    ;; => {:status :rejected :error {:error/category :session/hole-goal-mismatch ...}}"
+  [value]
   (if-not (= schema-version (:rainbow.session/schema-version value))
     {:status :rejected :error {:error/category :session/artifact-schema}}
     (let [environment-result (persistence/replay-artifact
@@ -121,7 +177,17 @@
         (validate-state (:environment environment-result)
                         (:rainbow.session/state value))))))
 
-(defn load! [path]
+(defn load!
+  "Reads a session saved by session/save! from the file PATH and replays it with
+  session/replay-artifact, so the proof can continue in a fresh process. Returns
+  {:status :valid :state state}, a replay-artifact rejection, or {:status :rejected :error
+  {:error/category :session/malformed-artifact :class ...} :message ...} when reading, parsing
+  or replaying the file throws.
+
+  Example:
+    (session/load! \"/tmp/session.edn\")
+    ;; => {:status :valid :state {...}}"
+  [path]
   (try
     (replay-artifact (edn/read-string (slurp path)))
     (catch Exception exception

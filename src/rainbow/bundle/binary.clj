@@ -33,7 +33,16 @@
 
 (def magic (.getBytes "RBN1" "US-ASCII"))
 
-(defn binary? [^bytes data]
+(defn binary?
+  "True when data, a byte array (such as a file's contents), starts with this format's magic
+  bytes \"RBN1\"; false otherwise, including for an array shorter than four bytes. It looks only
+  at the magic: whether the rest is well formed is for unpack to decide. read-bundle uses it to
+  tell a binary file from EDN.
+
+  Example:
+    (binary/binary? (.getBytes \"RBN1\" \"US-ASCII\"))
+    ;; => true"
+  [^bytes data]
   (and (>= (alength data) 4) (java.util.Arrays/equals (java.util.Arrays/copyOfRange data 0 4) ^bytes magic)))
 
 ;; ---------------------------------------------------------------- writing
@@ -66,7 +75,18 @@
 (def ^:private modes {:explicit 0 :implicit 1})
 
 (defn pack
-  "The bytes of a schema-3 (shared) bundle."
+  "The bytes of a schema-3 (shared) bundle.
+
+  shared-bundle is a map as rainbow.bundle.shared/encode returns it. It is validated first by
+  decoding it, so a malformed one is refused, never coerced into a different valid bundle.
+  Returns a byte array beginning with \"RBN1\" that unpack turns back into an equal map. Throws an
+  ex-info for a bundle that is not schema 3 (\"pack takes a shared (schema 3) bundle\"), one the
+  shared decoder refuses (\"malformed shared bundle: ..\"), a constant that is not a sha256 content
+  id, or a negative integer in a node. In the example, s is (shared/encode bundle).
+
+  Example:
+    (= s (binary/unpack (binary/pack s)))
+    ;; => true"
   ^bytes [shared-bundle]
   (when-not (= 3 (:rainbow.bundle/schema-version shared-bundle))
     (throw (ex-info "pack takes a shared (schema 3) bundle" {})))
@@ -147,7 +167,16 @@
 
 (defn unpack
   "The schema-3 bundle in bytes written by pack. Refuses anything malformed, with an
-  ex-info whatever went wrong while reading."
+  ex-info whatever went wrong while reading.
+
+  data is a byte array. Returns the schema-3 map, with its :constants (id strings) and :terms
+  (the node table) put back; it is not decoded into a plain bundle (rainbow.bundle.shared/decode
+  does that). The refusal's message starts \"malformed binary bundle: \" and its ex-data carries
+  :error/category :bundle/malformed-binary.
+
+  Example:
+    (binary/unpack (byte-array 0))
+    ;; => throws ex-info \"malformed binary bundle: not a binary bundle (magic)\""
   [^bytes data]
   (try (unpack* data)
        (catch clojure.lang.ExceptionInfo e (throw e))

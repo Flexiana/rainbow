@@ -1,4 +1,5 @@
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LP Certificate Viewer</title>
 <meta name="description" content="A linear program and the certificate Rainbow's kernel checked for it: feasible region, binding constraints, dual prices and every check step.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -410,14 +411,16 @@ ul.lines li .who { font-family: var(--font-body); font-size: var(--step--1); col
   // ---- optimality view -------------------------------------------------------------------------
   function optimalityHTML(e) {
     var st = e.steps, inst = e.instance, vars = e.variables.map(function (x) { return x.name; });
-    var cert = e.certify, good = cert.status === "certified";
+    var cert = e.certify, good = cert.status === "certified", estimated = cert["refused-by"] === "estimate";
     var out = [];
     out.push('<div class="verdict ' + (good ? "pass" : "fail") + '"><span class="eyebrow">Verdict from <code>' + esc(cert.function) + "</code></span>");
     out.push('<span class="headline">' + (good
       ? "Certified optimal (L4): no feasible plan " + (cert.sense === "minimize" ? "costs less" : "earns more") + " than " + fmt(cert.objective) + "."
+      : estimated ? "Not checked: certify’s cost estimate refused this certificate before the kernel saw it."
       : "Refused: this certificate does not prove the plan optimal.") + "</span>");
     out.push("<p>" + esc(e.story) + "</p>");
-    if (!good) out.push('<p>Kernel reason: <code>' + esc(cert["kernel-category"] || cert.message || "rejected") + "</code>. A refusal is the correct outcome here; the steps below show which comparison failed.</p>");
+    if (estimated) out.push('<p>Estimate: <code>' + esc(cert.message) + "</code></p><p>This is a prediction of the kernel’s cost, not a kernel refusal: the whole certificate was never checked, so this page does not say it is wrong. The steps below were each checked by the kernel on their own. lp-view runs certify with its default budget and cannot change it; to have the kernel decide, call <code>(rainbow.or.lp-certificate/certify env data {:preflight? false})</code> from the library.</p>");
+    else if (!good) out.push('<p>Kernel reason: <code>' + esc(cert["kernel-category"] || cert.message || "rejected") + "</code>. A refusal is the correct outcome here; the steps below show which comparison failed.</p>");
     out.push("</div>");
 
     out.push('<div class="grid2"><div class="stack"><h2>The program</h2>' + programHTML(e) + "</div>");
@@ -472,6 +475,7 @@ ul.lines li .who { font-family: var(--font-body); font-size: var(--step--1); col
     var decl = cert.declarations.map(function (d) {
       return '<li><span class="eq" style="font-family:var(--font-data);font-size:0.8rem"><span class="who">' + esc(d.name) + "</span>" + esc(d.id.slice(0, 19)) + "… axioms: " + (d.axioms.length ? esc(d.axioms.join(", ")) : "none") + "</span>" + mark({ kernel: d.status }) + "</li>";
     });
+    if (!decl.length && estimated) decl = ['<li><span class="eq"><span class="who">certify</span>not submitted to the kernel: the cost estimate refused it first</span><span class="chip fail">not checked</span></li>'];
     if (!decl.length) decl = ['<li><span class="eq"><span class="who">certify</span>no declaration was accepted</span>' + mark({ kernel: "rejected", category: cert["kernel-category"] }) + "</li>"];
     out.push(stepLI("The kernel accepts the whole certificate", "One proof term instantiates <code>" + esc(DATA.theorems.optimality.name) + "</code> with this instance's data; a second states the plan's objective value. Checked in " + cert.milliseconds + " ms." + (cert["audit-id"] ? " Audit id <code>" + esc(cert["audit-id"]) + "</code>." : ""), good, decl));
     out.push("</ol></section>");

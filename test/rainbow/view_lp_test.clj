@@ -6,6 +6,7 @@
             [clojure.java.shell :as shell]
             [clojure.string :as string]
             [clojure.test :refer [deftest is testing]]
+            [rainbow.kernel :as kernel]
             [rainbow.or.lp-certificate :as lp]
             [rainbow.view :as view]
             [rainbow.view.lp :as lp-view]))
@@ -129,3 +130,100 @@
             e (first (:examples data))]
         (is (map? e))
         (is (#{:certified :rejected} (get-in e [:certify :status])))))))
+
+;; B-20261103-2: when certify's cost estimate refused before the kernel ran (preflight :over-budget),
+;; lein lp-view printed "certify: rejected " with no reason, and the page called the estimate a
+;; kernel reason ("Refused: this certificate does not prove the plan optimal") and advised raising
+;; :reductions, which lp-view cannot do.
+;; Since B-20261102-5 the estimate admits every instance here at the default budget (the kernel
+;; checks them in milliseconds), so the refusal is provoked the way it really arises: lp-view run
+;; under a budget far below what the certificate needs. The environment is built first, outside it.
+(deftest an-estimate-refusal-is-named-as-an-estimate
+  (let [[instance certificate] (beyond-a-long "an objective past 2^63")
+        built @env
+        e (first (:examples (binding [kernel/*reduction-budget* 2]
+                              (lp-view/view-data built instance certificate))))
+        c (:certify e)
+        line (lp-view/certify-line c)]
+    (testing "certify refused it on the estimate, not in the kernel"
+      (is (= :rejected (:status c)))
+      (is (= "estimate" (:refused-by c)))
+      (is (string/includes? (:message c) "Predicted cost")))
+    (testing "the CLI line carries the reason and says how to have the kernel decide"
+      (is (string/includes? line (:message c)))
+      (is (string/includes? line "cost estimate"))
+      (is (string/includes? line "{:preflight? false}")))
+    (testing "the advice works: without the estimate the kernel certifies it"
+      (is (= :certified (:status (lp/certify @env (merge instance certificate) {:preflight? false})))))
+    (testing "the page words the refusal by its kind"
+      (let [html (slurp "scripts/lp-view.html")]
+        (is (string/includes? html "cert[\"refused-by\"] === \"estimate\""))
+        (is (string/includes? html "not a kernel refusal"))
+        (is (string/includes? html "{:preflight? false}")))))
+  (testing "a kernel refusal is still named as one, with its category"
+    (let [c (:certify (first (:examples (lp-view/view-data @env penalty-mix {:plan [3 0] :prices [0 1]}))))]
+      (is (= "kernel" (:refused-by c)))
+      (is (string/includes? (lp-view/certify-line c) (:kernel-category c)))))
+  (testing "a certified certificate prints its objective"
+    (let [c (:certify (first (:examples (lp-view/view-data @env penalty-mix penalty-certificate))))]
+      (is (nil? (:refused-by c)))
+      (is (= "certify: certified 6" (lp-view/certify-line c))))))
+
+;; B-20261105-8: a certificate the kernel refuses printed
+;; "wrote lp-out/refused/index.html and lp-view.json; certify: rejected :kernel/type-mismatch", a kernel
+;; category that reads like an internal error, while the page names the comparison that failed
+;; (row 2, 4 <= 3). The line now leads with the first failing step, in the page's order.
+(def ^:private over-capacity
+  [{:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 1]} {:plan [4 0] :prices [1 1]}])
+
+(deftest a-kernel-refusal-names-the-first-failing-step
+  (let [[instance certificate] over-capacity
+        built @env
+        e (first (:examples (lp-view/view-data built instance certificate)))]
+    (testing "the kernel refused it, and only row 2 is over its capacity"
+      (is (= :rejected (get-in e [:certify :status])))
+      (is (= "kernel" (get-in e [:certify :refused-by])))
+      (is (some? (get-in e [:certify :kernel-category])))
+      (is (= [:checked :rejected] (map #(get-in % [:within-capacity :kernel]) (get-in e [:steps :rows])))))
+    (testing "the first failing step is that row, with its numbers"
+      (is (= "row 2, use 4 <= capacity 3" (lp-view/first-failing-step e)))
+      (is (string/starts-with? (lp-view/certify-line (:certify e) e)
+                               "certify: rejected -- first failing step: row 2, use 4 <= capacity 3 -- kernel category ")))
+    (testing "lein lp-view's last line leads with it, then the kernel category"
+      (let [dir (doto (java.io.File/createTempFile "rainbow-lp-view-step" "") (.delete) (.mkdirs))
+            write (fn [name value] (let [f (io/file dir name)] (spit f (pr-str value)) (str f)))
+            out (str (io/file dir "out"))
+            code (atom nil)
+            output (with-redefs [lp-view/environment (fn [& _] built)]
+                     (with-out-str (reset! code (lp-view/run [(write "instance.edn" instance) (write "certificate.edn" certificate) out]))))]
+        (is (= 1 @code) output)
+        (is (string/includes? output (str "wrote " out "/index.html and lp-view.json; certify: rejected -- first failing step: row 2, use 4 <= capacity 3"))
+            output)
+        (is (string/includes? output (str (get-in e [:certify :kernel-category]))) output))))
+  (testing "each kind of step is named, in the page's order"
+    (doseq [[certificate expected]
+            [[{:plan [-1 0] :prices [0 2]} "plan x1 = -1 >= 0"]
+             [{:plan [3 0] :prices [0 1]} "x1, column price 1 >= margin 2"]
+             [{:plan [3 0] :prices [-1 3]} "row 1, price y1 = -1 >= 0"]
+             [{:plan [2 0] :prices [0 2]} "objective, plan value 4 = bound 6 (gap 2)"]]]
+      (let [e (first (:examples (lp-view/view-data @env penalty-mix certificate)))]
+        (is (= :rejected (get-in e [:certify :status])) (pr-str certificate))
+        (is (= expected (lp-view/first-failing-step e)) (pr-str certificate))
+        (is (string/includes? (lp-view/certify-line (:certify e) e) (str "first failing step: " expected)) (pr-str certificate)))))
+  (testing "a certified certificate has no failing step, and its line is unchanged"
+    (let [e (first (:examples (lp-view/view-data @env penalty-mix penalty-certificate)))]
+      (is (nil? (lp-view/first-failing-step e)))
+      (is (= "certify: certified 6" (lp-view/certify-line (:certify e) e))))))
+
+;; B-20261105-3: the page had no viewport meta, so a phone laid it out at 980 px and scaled it to
+;; 375 (11 px text at about 4 px). The Proof Explorer has the tag; the page now carries the same one,
+;; and the program and its picture stack in one column below 820 px.
+(deftest the-page-is-laid-out-for-a-phone
+  (let [html (slurp "scripts/lp-view.html")
+        explorer (slurp "scripts/proof-explorer.html")
+        tag "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"]
+    (is (string/includes? explorer tag))
+    (is (string/includes? html tag))
+    (is (some-> (string/index-of html tag) (< (string/index-of html "<style>"))) "in the head, before the styles")
+    (is (string/includes? html "@media (max-width: 820px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }"))
+    (is (string/includes? html ".tablebox { overflow-x: auto;") "wide tables scroll inside their box, not the page")))

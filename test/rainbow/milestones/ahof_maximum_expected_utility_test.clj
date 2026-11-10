@@ -16,7 +16,7 @@
     (is (= :replayed (:status loaded)))
     (is (= :passed (:status report)))
     (is (= :replayed (:status checkpoint)))
-    (is (= 1237 (get-in report [:checkpoint :exact-mathlib-mappings])))
+    (is (= 1236 (get-in report [:checkpoint :exact-mathlib-mappings])))
     (is (= :proved (:ahof/outcome d17)))
     (is (nil? (:ahof/pending-reason d17)))
     (is (false? (:ahof/shared-foundations-counted-as-algorithm? d17)))

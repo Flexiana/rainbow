@@ -256,7 +256,7 @@
          :not-claimed
          [:production-decision-system :real-valued-probability
           :clojure-program-correspondence :global-argmax-over-infinite-actions]}
-        packet (assoc base :evidence/id (canonical/content-id base))]
+        packet (ahof/with-evidence-id base)]
     packet))
 
 (defn ledger-entry [packet]
@@ -284,7 +284,7 @@
 (defn load-report [path]
   (try
     (let [value (edn/read-string (slurp path))
-          expected (canonical/content-id (dissoc value :evidence/id))]
+          expected (ahof/evidence-id value)]
       (if (= expected (:evidence/id value))
         {:status :replayed :evidence/id expected :report value}
         {:status :rejected :error/category :ahof-d17/evidence-id-mismatch}))

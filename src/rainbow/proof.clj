@@ -5,23 +5,60 @@
             [rainbow.kernel :as kernel]
             [rainbow.term :as term]))
 
-(defn hole [id] [:hole id])
-(defn hole? [value] (and (vector? value) (= :hole (first value)) (= 2 (count value))))
+(defn hole
+  "A hole: the placeholder [:hole ID] that a partial proof term holds where the open goal with
+  :goal/id ID will be filled in. Returns the two-element vector [:hole id].
 
-(defn replace-hole [partial id replacement]
+  Example:
+    (proof/hole \"g-0\")
+    ;; => [:hole \"g-0\"]"
+  [id] [:hole id])
+(defn hole?
+  "True when VALUE is a hole, i.e. a two-element vector whose first element is :hole (any id);
+  false otherwise.
+
+  Example:
+    (proof/hole? [:hole \"g-0\"])
+    ;; => true"
+  [value] (and (vector? value) (= :hole (first value)) (= 2 (count value))))
+
+(defn replace-hole
+  "Fills the hole with id ID in the partial proof term PARTIAL with REPLACEMENT (a term, which may
+  itself contain new holes), walking nested vectors. Returns the new partial term; PARTIAL comes
+  back unchanged when it holds no such hole.
+
+  Example:
+    (proof/replace-hole [:app [:hole \"g-0\"] [:bound 0]] \"g-0\" [:bound 1])
+    ;; => [:app [:bound 1] [:bound 0]]"
+  [partial id replacement]
   (cond
     (= partial (hole id)) replacement
     (not (vector? partial)) partial
     :else (mapv #(replace-hole % id replacement) partial)))
 
-(defn contains-holes? [partial]
+(defn contains-holes?
+  "True when the partial proof term PARTIAL still contains at least one hole anywhere inside it
+  (an unfinished proof), false for a complete term.
+
+  Example:
+    (proof/contains-holes? [:lam [:sort [:zero]] [:hole \"g-1\"] :explicit])
+    ;; => true"
+  [partial]
   (cond
     (hole? partial) true
     (vector? partial) (boolean (some contains-holes? partial))
     :else false))
 
 (defn term-axioms
-  "Computes the explicit transitive axiom closure of a proof term."
+  "Computes the explicit transitive axiom closure of a proof term.
+  Takes CHECKED-ENVIRONMENT and PROOF-TERM; returns the set of declaration ids (\"sha256:...\"
+  strings) of the axioms the term depends on: for every constant in the term that the environment
+  declares, its recorded :rainbow/axioms, plus the constant itself when it is an axiom. Constants
+  the environment does not declare are skipped. A term without constants gives #{}.
+
+  Example:
+    (proof/term-axioms env [:lam [:sort [:zero]] [:bound 0] :explicit])
+    ;; => #{}"
   [checked-environment proof-term]
   (reduce
    (fn [result id]
@@ -33,7 +70,15 @@
    (term/constants proof-term)))
 
 (defn close-over-context
-  "Abstracts an open term over an innermost-first local context."
+  "Abstracts an open term over an innermost-first local context.
+  CONTEXT is a vector of {:goal/type type :goal/mode mode} maps whose first entry is [:bound 0];
+  CONSTRUCTOR is term/pi-term (to close a goal's target into a type) or term/lambda-term (to close
+  a proof). A missing :goal/mode counts as :explicit. Returns the closed term; an empty context
+  returns EXPRESSION unchanged.
+
+  Example:
+    (proof/close-over-context [{:goal/type [:sort [:zero]]}] [:bound 0] term/pi-term)
+    ;; => [:pi [:sort [:zero]] [:bound 0] :explicit]"
   [context expression constructor]
   (reduce (fn [body {:goal/keys [type mode]}]
             (constructor type body (or mode :explicit)))
@@ -41,14 +86,29 @@
           context))
 
 ;; ---- untrusted search-side conversion: fast answers the kernel would give; it rechecks every proof ----
-(defn application-spine [expression]
+(defn application-spine
+  "Splits a (possibly nested) application into its head and its arguments in order. Returns
+  [head [argument ...]]; an expression that is not an [:app ...] comes back as [expression []].
+
+  Example:
+    (proof/application-spine [:app [:app [:const \"f\" []] [:bound 0]] [:bound 1]])
+    ;; => [[:const \"f\" []] [[:bound 0] [:bound 1]]]"
+  [expression]
   (loop [current expression arguments []]
     (if (= :app (first current)) (recur (second current) (into [(nth current 2)] arguments)) [current arguments])))
 
 (def ^:private memos (atom {}))
 (defn memoized
   "A pure function of (environment, key), remembered for the latest environment: 256 results per
-  `kind` (65536 for ::infer), so a search pays for a normal form, type or hash once."
+  `kind` (65536 for ::infer), so a search pays for a normal form, type or hash once.
+  KIND is a keyword naming the cache, ENVIRONMENT is compared by identity, KEY is any value and
+  COMPUTE is a function of no arguments, called only on a miss. Returns the cached value, or
+  COMPUTE's value (then remembered). A different environment, or a full cache, starts a fresh
+  cache for that kind.
+
+  Example:
+    (proof/memoized :demo env :answer (fn [] 42))
+    ;; => 42"
   [kind environment key compute]
   (let [[latest cache] (get @memos kind)]
     (if-let [hit (and (identical? latest environment) (find cache key))]
@@ -58,7 +118,15 @@
                                                         [latest (assoc cache key value)] [environment {key value}])))
         value))))
 
-(defn normal [environment expression]
+(defn normal
+  "Untrusted search-side helper: the kernel's normal form of EXPRESSION in ENVIRONMENT (the :term
+  of kernel/normalize, with numerals given back in unary form), memoized per environment.
+  Returns the normal term, or nil when the kernel rejects the term or exceeds its budget.
+
+  Example:
+    (proof/normal env [:sort [:zero]])
+    ;; => [:sort [:zero]]"
+  [environment expression]
   (memoized ::normal environment expression #(:term (kernel/normalize environment expression))))
 
 (def ^:private numerals #{(second @#'kernel/zero-term) (second @#'kernel/succ-term)})
@@ -67,7 +135,13 @@
 
 (defn rigid-view
   "The whnf of `expression` when its head fixes its normal form's outer shape (Pi, sort, bound
-  variable, or a non-numeral constant: whnf leaves no redex at a constant head), else nil."
+  variable, or a non-numeral constant: whnf leaves no redex at a constant head), else nil.
+  Takes ENVIRONMENT and EXPRESSION; also returns nil when the kernel's whnf fails (for example on
+  an unknown constant). A lambda, a let or a literal head gives nil.
+
+  Example:
+    (proof/rigid-view env [:sort [:zero]])
+    ;; => [:sort [:zero]]"
   [environment expression]
   (let [view (head-view environment expression) [head arguments] (application-spine view)]
     (when (case (first head) (:pi :sort) (empty? arguments) :bound true :const (not (numerals (second head))) false)
@@ -75,7 +149,13 @@
 
 (defn distinct-normal-forms?
   "True only when the normal forms differ (so kernel definitional equality, which compares them up
-  to levels, is false): rigid views differ in shape, head, arity or a corresponding part."
+  to levels, is false): rigid views differ in shape, head, arity or a corresponding part.
+  Takes ENVIRONMENT, the terms LEFT and RIGHT, and DEPTH, the recursion bound (search uses 24).
+  Returns a boolean; false means \"not shown different\", not \"equal\" (equal inputs give false).
+
+  Example:
+    (proof/distinct-normal-forms? env [:sort [:zero]] [:pi [:sort [:zero]] [:sort [:zero]] :explicit] 24)
+    ;; => true"
   [environment left right depth]
   (let [l (when (and (pos? depth) (not= left right)) (rigid-view environment left))
         r (when l (rigid-view environment right))
@@ -90,13 +170,28 @@
              (or (not= (second lh) (second rh)) (not= (count la) (count ra))) true
              :else (some true? (map different? la ra)))))))
 
-(defn convertible? [environment left right & _]   ; = (true? (kernel/definitionally-equal? ...))
+(defn convertible?
+  "Untrusted fast definitional-equality test used by search: false at once when
+  distinct-normal-forms? (depth 24) shows the normal forms differ, otherwise true exactly when
+  kernel/definitionally-equal? returns true (a resource-limit answer counts as false). Takes
+  ENVIRONMENT, LEFT and RIGHT; extra arguments are ignored. Returns a boolean.
+
+  Example:
+    (proof/convertible? env [:sort [:zero]] [:sort [:zero]])
+    ;; => true"
+  [environment left right & _]   ; = (true? (kernel/definitionally-equal? ...))
   (and (not (distinct-normal-forms? environment left right 24))
        (true? (kernel/definitionally-equal? environment left right))))
 
 (defn rigidly-free?
   "True only when bound `index` survives in the normal form: it occurs at a rigid head or in a part
-  of a Pi or of an application with a constant or variable head."
+  of a Pi or of an application with a constant or variable head.
+  Takes ENVIRONMENT, EXPRESSION, the de Bruijn INDEX and DEPTH, the recursion bound. Returns a
+  boolean; false means \"not shown to occur\", not \"absent\".
+
+  Example:
+    (proof/rigidly-free? env [:bound 0] 0 24)
+    ;; => true"
   [environment expression index depth]
   (let [view (when (pos? depth) (head-view environment expression))
         [head arguments] (application-spine view)
@@ -116,12 +211,33 @@
          {:status :rejected :error (ex-data exception) :message (ex-message exception)})))
 
 (defn check-in-context
+  "Kernel check that EXPRESSION has type EXPECTED in a goal's local CONTEXT (a vector of
+  {:goal/type type ...} maps, innermost first), trusting the context's types instead of
+  re-checking them. The optional universe-parameters argument is ignored. Returns
+  {:status :checked :term expression :type expected}, or {:status :rejected :error ex-data
+  :message ...} when the kernel rejects the term (a malformed term is rejected the same way).
+
+  Example:
+    (proof/check-in-context env [{:goal/type [:sort [:zero]]}] [:bound 0] [:sort [:zero]])
+    ;; => {:status :checked :term [:bound 0] :type [:sort [:zero]]}"
   ([environment context expression expected] (check-in-context environment context expression expected #{}))
   ([environment context expression expected _universe-parameters]
    (in-context #(do (#'kernel/check* %1 %2 %3 %4) {:status :checked :term %3 :type %4})
                environment context expression expected)))
 
-(defn infer-in-context [environment context expression _universe-parameters]
+(defn infer-in-context
+  "Kernel type inference for EXPRESSION in a goal's local CONTEXT (a vector of {:goal/type ...}
+  maps, innermost first, trusted as in check-in-context), memoized per environment. The fourth
+  argument (universe parameters) is ignored. Returns {:status :checked :type type}, or
+  {:status :rejected :error ...}: an application whose parts fail, whose function type is no Pi
+  or whose argument type certainly differs from the domain is rejected early with :error
+  {:error/category :proof/certain-type-mismatch}; other kernel errors carry the kernel's ex-data
+  and a :message.
+
+  Example:
+    (proof/infer-in-context env [{:goal/type [:sort [:zero]]}] [:bound 0] #{})
+    ;; => {:status :checked :type [:sort [:zero]]}"
+  [environment context expression _universe-parameters]
   (memoized
    ::infer environment [(mapv :goal/type context) expression]
    ;; an application the kernel must reject (a part fails, the function's type is no Pi, or the
@@ -135,7 +251,16 @@
         {:status :rejected :error {:error/category :proof/certain-type-mismatch}}
         (in-context #(hash-map :status :checked :type (#'kernel/infer* %1 %2 %3)) environment context expression))))))
 
-(defn session-id [environment target context universes]
+(defn session-id
+  "The content id (a \"sha256:...\" string) that identifies a proof session: a hash of the
+  environment's id, the root TARGET, the types of the root CONTEXT (a vector of {:goal/type ...}
+  maps) and the sorted UNIVERSES names. proof/start stores it as :proof/session-id and
+  session/validate-state recomputes it to detect a state moved to a different problem.
+
+  Example:
+    (= (proof/session-id env target [] []) (get-in (proof/start env target) [:state :proof/session-id]))
+    ;; => true"
+  [environment target context universes]
   (canonical/content-id
    {:environment (environment/environment-id environment)
     :target target
@@ -143,6 +268,21 @@
     :universes (vec (sort-by str universes))}))
 
 (defn start
+  "Starts a proof of TARGET (a core term that must be a type, such as a proposition) in
+  ENVIRONMENT. A proof state is an immutable map holding the environment, the open goals (each a
+  target type in a local context of named hypotheses; the first goal is the focused one) and a
+  partial proof term with a hole for every open goal; tactics (tactic/run) and search
+  (search/prove) take a state and return new ones. OPTIONS: :context, a vector of hypothesis
+  types, innermost first (the first is [:bound 0]); :names, their names (default h0, h1, ...);
+  :universes, the universe parameter names TARGET may use (e.g. ['u]).
+  Returns {:status :ready :state state} with the single goal \"g-0\", or {:status :rejected
+  :error {:error/category :proof/invalid-target :cause kernel-result}} when TARGET does not
+  type-check or is not a type. The example's target is the proposition \"for every A : Prop,
+  A implies A\".
+
+  Example:
+    (proof/start env [:pi [:sort [:zero]] [:pi [:bound 0] [:bound 1] :explicit] :explicit])
+    ;; => {:status :ready :state {:rainbow/kind :proof-state :proof/goals [{:goal/id \"g-0\" ...}] ...}}"
   ([environment target] (start environment target {}))
   ([environment target {:keys [context names universes]
                         :or {context [] names [] universes []}}]
@@ -184,13 +324,37 @@
                   :proof/attempted #{}
                   :proof/metrics {:kernel-checks 1 :branches 0}}})))))
 
-(defn current-goal [state]
+(defn current-goal
+  "The focused goal of STATE (the one tactics act on): the first of :proof/goals, a map
+  {:goal/id \"g-N\" :goal/context [local ...] :goal/target term :goal/path [...]}, where each local
+  is {:goal/name sym :goal/type term :goal/mode mode}, innermost first. Returns nil when no goal
+  is open.
+
+  Example:
+    (proof/current-goal (:state (proof/start env target)))
+    ;; => {:goal/id \"g-0\" :goal/context [] :goal/target target :goal/path []}"
+  [state]
   (first (:proof/goals state)))
 
-(defn fresh-goal-id [state]
+(defn fresh-goal-id
+  "The id the next new goal of STATE will get: \"g-\" followed by :proof/next-id. It does not
+  change STATE (proof/progress advances the counter).
+
+  Example:
+    (proof/fresh-goal-id (:state (proof/start env target)))
+    ;; => \"g-1\""
+  [state]
   (str "g-" (:proof/next-id state)))
 
-(defn fail-result [state tactic category detail]
+(defn fail-result
+  "Builds the standard tactic failure result {:status :failure :state state :failure
+  {:failure/category category :failure/tactic tactic :failure/detail detail}}. STATE is the
+  unchanged input state, so a failed tactic never loses work.
+
+  Example:
+    (proof/fail-result state :exact :tactic/type-mismatch {:term [:bound 0]})
+    ;; => {:status :failure :state state :failure {:failure/category :tactic/type-mismatch :failure/tactic :exact :failure/detail {:term [:bound 0]}}}"
+  [state tactic category detail]
   {:status :failure
    :state state
    :failure {:failure/category category
@@ -198,7 +362,20 @@
              :failure/detail detail}})
 
 (defn progress
-  "Replaces the focused goal and either returns a new state or kernel-checks a terminal term."
+  "Replaces the focused goal and either returns a new state or kernel-checks a terminal term.
+  REPLACEMENT fills the focused goal's hole and may hold holes for NEW-GOALS, which go in front
+  of the remaining goals; EVENT (a map with :event/tactic) is appended to :proof/history.
+  While goals remain, returns {:status :progress :state ... :goals ... :event ...}. When none
+  remain, the term is closed over the root context and kernel-checked against the root target:
+  {:status :proved :proof {:rainbow/kind :checked-proof :proof/term ... :proof/type ...
+  :proof/environment-id ... :proof/axioms ... :proof/history ...} :state ... :kernel ... :event ...},
+  or a failure on the original state with :proof/orphan-hole or :proof/kernel-rejected-terminal.
+  In the example, state is the fresh proof/start state for the target
+  [:pi [:sort [:zero]] [:pi [:bound 0] [:bound 1] :explicit] :explicit].
+
+  Example:
+    (proof/progress state [:lam [:sort [:zero]] [:lam [:bound 0] [:bound 0] :explicit] :explicit] [] {:event/tactic :exact})
+    ;; => {:status :proved :proof {:rainbow/kind :checked-proof ...} ...}"
   [state replacement new-goals event]
   (let [focused (current-goal state)
         updated (-> state

@@ -304,7 +304,20 @@
 ;; ---- search entry point -------------------------------------------------------------------------
 (defn steps
   "Search steps for the focused goal of `state`: a closing :exact, else a :refine to the rewritten
-  goal. Untrusted; tactic/exact and the terminal kernel check decide."
+  goal. Untrusted; tactic/exact and the terminal kernel check decide.
+
+  state is a proof state; the options map may hold :reuse-index (rules come from the theorems
+  it admits under :reuse-policy, merged over reuse/default-policy; without an index only local
+  hypotheses and definitions are used), :simp-fuel (default 100000 at the root, 5000 later) and
+  :simp-depth (default 6). Returns a vector of one step map, [{:tactic :exact :term proof
+  :source :native-simp :focus/phase :invertible}] or [{:tactic :refine :template ... :targets
+  [rewritten-goal] :source :native-simp :focus/phase :equality}], or nil when the environment
+  has no equality/Eq, nothing applies, or the fuel runs out.
+
+  Example:
+    ;; goal f (g a) = a; index holds the theorem forall x, x = f (g x)
+    (simp/steps state {:reuse-index index :reuse-policy {:allowed-axioms axioms}})
+    ;; => [{:tactic :exact :term ... :source :native-simp :focus/phase :invertible}]"
   [state {:keys [reuse-index reuse-policy simp-fuel simp-depth]}]
   (let [root? (empty? (:proof/history state))   ; the root gets a large budget, later states a small one
         simp-fuel (or simp-fuel (if root? 100000 5000))

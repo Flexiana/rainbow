@@ -6,6 +6,9 @@ mathlib_dir="${1:?usage: export-mathlib-catalog.sh MATHLIB_CHECKOUT [OUTPUT.edn.
 output_path="${2:-/tmp/rainbow-mathlib-v4.30.0-catalog.edn.gz}"
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 rainbow_dir="$(dirname -- "$script_dir")"
+# lean runs after cd "$mathlib_dir", so every path handed to it must be absolute
+mathlib_dir="$(CDPATH= cd -- "$mathlib_dir" && pwd)"
+output_path="$(CDPATH= cd -- "$(dirname -- "$output_path")" && pwd)/$(basename -- "$output_path")"
 actual_commit="$(git -C "$mathlib_dir" rev-parse HEAD)"
 
 if [ "$actual_commit" != "$pinned_commit" ]; then

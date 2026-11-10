@@ -73,7 +73,19 @@
 
 (defn named-type
   "The declaration's type annotated with source binder names, or nil when no loaded
-  spec elaborates to exactly this type."
+  spec elaborates to exactly this type.
+
+  env is the environment the type's constants resolve in, alias the declaration's name (a
+  symbol) and type its kernel type. The specs searched are the maps with that :name and a :type
+  held by public vars of the namespaces loaded in this JVM. The result is type with a name as a
+  fifth element of each binder whose source form lines up ([:pi domain body mode name], likewise
+  :lam); with the names removed it is exactly type. In the example, env has
+  rainbow.math.rational.signed.lp-duality-on installed (and that namespace loaded) and type is the
+  theorem's :rainbow/type.
+
+  Example:
+    (render/named-type env 'optimization/signed-lp-optimality-certificate-on type)
+    ;; => [:pi ... A]"
   [env alias type]
   (some (fn [spec]
           (let [r (elaborate/core-expression env (:type spec))]
@@ -163,7 +175,8 @@
             (numeral [t]
               (loop [t t n 0]
                 (let [[h args] (spine t) a (when (= :const (first h)) (aliases (second h)))]
-                  (cond (and (= 'data/zero a) (empty? args)) n
+                  (cond (and (= :nat (first t)) (= 2 (count t))) (+ n (second t))
+                        (and (= 'data/zero a) (empty? args)) n
                         (and (= 'data/succ a) (= 1 (count args))) (recur (first args) (inc n))))))
             (rational [t]
               (let [[h args] (spine t) a (when (= :const (first h)) (aliases (second h)))]
@@ -219,6 +232,7 @@
                   (case (first t)
                     :sort (sort-name (second t))
                     :bound (nth names (second t) (str "?" (second t)))
+                    :nat (str (numeral t))
                     :const (if (numeral t) "0" (if-let [n (id->notation (second t))]
                              (if (and (:symbol n) (not (:special n))) (do (note! n) (:symbol n)) (str (:alias n)))
                              (alias-of (second t))))
@@ -309,16 +323,47 @@
 
 (defn statement
   "The statement of a checked declaration, laid out like a signature. Returns
-  {:text :names :elided :legend}."
+  {:text :names :elided :legend}; :names is :source or :generated, nil when the statement has no
+  binders (so there are no names to report).
+
+  id-or-alias is an alias symbol or a content id string (the header then uses the declaration's
+  first alias in sorted order). opts: :max-depth, the term depth printed before an elision
+  (default 14), and :width, the line width that data binders are packed into (default 88).
+  :text is the header, one line per binder group, the conclusion (after an arrow when there are
+  hypotheses), and a where line per abbreviation; :names is :source when binder names came from
+  the loaded source spec (see named-type), else :generated, and nil when the type has no binder; :elided counts the term nodes printed as an elision; :legend is a
+  sorted map from each notation used to the constant it stands for (its alias, or a note naming
+  it). A literal [:nat n] prints as the decimal n. A name that does not resolve throws (an
+  IllegalArgumentException from the printer) rather than returning a result.
+
+  Example:
+    (render/statement env 'optimization/signed-lp-optimality-certificate-on)
+    ;; => {:text \"optimization/signed-lp-optimality-certificate-on.{u} :\\n  (A B : Type u) ...\" :names :source :elided 0 :legend {\"≤\" \"signed/at-most\" ...}}"
   ([env id-or-alias] (statement env id-or-alias {}))
   ([env id-or-alias opts]
    (let [id (environment/resolve-id env id-or-alias)
          decl (environment/declaration env id)]
      (declaration-statement env decl (if (symbol? id-or-alias) id-or-alias (first (sort (:rainbow/aliases decl)))) opts))))
 
+(defn- binders?
+  "Whether t has a binder anywhere (a forall, a function or a let)."
+  [t]
+  (boolean (some #(and (vector? %) (#{:pi :lam :let} (first %))) (tree-seq vector? seq t))))
+
 (defn declaration-statement
   "Like statement, for a declaration given as data (for example one read from a proof
-  bundle before it is checked). Its constants must resolve in env."
+  bundle before it is checked). Its constants must resolve in env. A statement with no
+  hypotheses prints its conclusion without the arrow that would follow them (B-20261105-11).
+
+  decl is a declaration map (its :rainbow/type and :rainbow/universes are used); alias is the
+  name printed in the header and the name a source spec is looked up by; opts are statement's
+  (:max-depth, :width). Returns the same {:text :names :elided :legend} map as statement. In the
+  example, decl is the declaration of optimization/signed-lp-optimality-certificate-on, printed
+  under an alias that no loaded spec has, so its binder names are generated (x₁, ...).
+
+  Example:
+    (:names (render/declaration-statement env decl 'not/a-loaded-spec))
+    ;; => :generated"
   ([env decl alias] (declaration-statement env decl alias {}))
   ([env decl alias {:keys [width] :or {width 88} :as opts}]
    (let [
@@ -355,14 +400,26 @@
          header (str alias (when (seq (:rainbow/universes decl))
                              (str ".{" (string/join ", " (:rainbow/universes decl)) "}")) " :")
          wheres (for [[s nm] (sort-by val abbreviations)] (str "  where " nm " := " s))]
-     {:text (string/join "\n" (concat [header] lines [(str "  → " concl)] wheres))
-      :names (if named :source :generated)
+     {:text (string/join "\n" (concat [header] lines [(str (if (seq params) "  → " "  ") concl)] wheres))
+      :names (when (binders? (:rainbow/type decl)) (if named :source :generated))
       :elided elided
       :legend legend})))
 
-(defn print-statement [env id-or-alias & [opts]]
+(defn print-statement
+  "Prints the statement of a declaration for people, as lein show does: statement's :text, then one
+  note line \"  -- \" holding \"binder names: source\" (or generated) and \"n term nodes elided as
+  …⟨n⟩\", joined by \"; \" (the binder-names note is left out when the statement has no binders, the
+  elision note when nothing was elided, and the whole line when both are), then one
+  \"  -- SYMBOL  MEANING\" line per legend entry. env, id-or-alias and the optional opts map are
+  statement's. Returns nil; a name that does not resolve throws, as in statement.
+
+  Example (env: equality and data/Nat with the theorem fixture/two-is-two : 2 = 2, as in render_test):
+    (with-out-str (render/print-statement env 'fixture/two-is-two))
+    ;; => \"fixture/two-is-two :\\n  2 = 2\\n  -- =  equality/Eq\\n\""
+  [env id-or-alias & [opts]]
   (let [{:keys [text names elided legend]} (statement env id-or-alias opts)]
     (println text)
-    (println (str "  -- binder names: " (name names)
-                  (when (pos? elided) (str "; " elided " term nodes elided as …⟨n⟩"))))
+    (when-let [notes (seq (remove nil? [(when names (str "binder names: " (name names)))
+                                        (when (pos? elided) (str elided " term nodes elided as …⟨n⟩"))]))]
+      (println (str "  -- " (string/join "; " notes))))
     (doseq [[sym meaning] legend] (println (str "  -- " sym "  " meaning)))))

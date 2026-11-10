@@ -14,7 +14,15 @@
 
 (def schema-version 1)
 
-(defn environment-id [environment]   ; a search asks per state; remembered for the latest environment
+(defn environment-id
+  "The environment's id (environment/environment-id: a content id over its declaration and
+  inductive-block ids), remembered for the latest environment value so a search that asks once per
+  state computes it once. Returns a \"sha256:...\" string.
+
+  Example:
+    (= (reuse/environment-id env) (environment/environment-id env))
+    ;; => true"
+  [environment]   ; a search asks per state; remembered for the latest environment
   (proof/memoized ::environment-id environment nil #(environment/environment-id environment)))
 
 (def default-policy
@@ -77,7 +85,17 @@
       (walk expression))))
 
 (defn normalized-type-key
-  "Content key modulo both term binders and universe-parameter names."
+  "Content key modulo both term binders and universe-parameter names.
+
+  Normalizes type with the kernel (or calls the :normal thunk when given), renames its universe
+  parameters (universe-parameters, else their order of first occurrence) to canonical names, and
+  returns the content id of the result, a \"sha256:...\" string; :incremental? true streams the
+  same id. Throws ex-info with :error/category :reuse/normalization-failed when the type does not
+  normalize.
+
+  Example:
+    (= (reuse/normalized-type-key env type) (reuse/normalized-type-key env type nil {:incremental? true}))
+    ;; => true"
   ([checked-environment type]
    (normalized-type-key checked-environment type nil))
   ([checked-environment type universe-parameters]
@@ -148,7 +166,19 @@
   inspectable but are never returned. Universe-polymorphic constants are
   instantiated only when their named parameters occur in the exact target.
   `:incremental? true` streams normalized-type and index identity encodings;
-  entries, schema and all existing :reuse/id values remain identical."
+  entries, schema and all existing :reuse/id values remain identical.
+
+  Indexes every :theorem with a value (only those in :include-ids when given), entries sorted by
+  declaration id. Returns {:reuse/schema-version 1
+  :reuse/environment-id id :reuse/entries [...] :reuse/by-type {type-key [declaration-id ...]}
+  :reuse/quarantined [...] :reuse/id id}; :reuse/by-type holds active entries only, and a theorem
+  whose type does not normalize within the reduction budget goes to :reuse/quarantined
+  (:reuse/quarantine-reason :normalization-resource-limit) instead of aborting the build.
+
+  Example:
+    ;; env, a checked environment whose theorem types all normalize
+    (reuse/build-index env)
+    ;; => {:reuse/schema-version 1 :reuse/entries [...] :reuse/quarantined [] ...}"
   ([checked-environment] (build-index checked-environment {}))
   ([checked-environment {:keys [include-ids lifecycle evidence incremental?]
                          :or {lifecycle {} evidence {}}}]
@@ -250,7 +280,16 @@
 (defn admits
   "A predicate on a step's terms (holes allowed) for a search over `index`: each theorem constant
   in them is an index entry eligible under `policy` (so a hold-out applies), each axiom an allowed
-  one. Constants of `seed` (a proposal's partial proof: the caller's own choice) pass."
+  one. Constants of `seed` (a proposal's partial proof: the caller's own choice) pass.
+
+  policy is merged over default-policy; seed is a term or nil. Returns a function of a value
+  (a term or a collection of terms) that returns true or false. Constants that are neither
+  theorems nor axioms (definitions, inductive types) always pass.
+
+  Example:
+    ;; id, an axiom-free theorem in index
+    ((reuse/admits index env {} nil) [(term/constant id [])])
+    ;; => true"
   [index environment policy seed]
   (let [policy (merge default-policy policy) by-id (:by-id (index-view index))
         ids #(keep (fn [x] (when (and (vector? x) (= :const (first x))) (second x))) (tree-seq vector? seq %))
@@ -264,7 +303,20 @@
   "Returns exact normalized-type matches in deterministic semantic order.
 
   Ranking exposes separate evidence components rather than an opaque score.
-  Every returned `:reuse/term` still requires tactic and kernel checking."
+  Every returned `:reuse/term` still requires tactic and kernel checking.
+
+  target is a type term; policy (merged over default-policy) filters entries by axioms, sources,
+  denied dependencies and required concepts. Returns {:status :matched :reuse/type-key key
+  :candidates [...] :examined n :returned n}, each candidate holding :reuse/declaration-id,
+  :reuse/term (the constant at the target's universe levels), :reuse/score, :reuse/concepts,
+  :reuse/dependencies, :reuse/axioms and :reuse/source. An environment other than the index's
+  gives {:status :rejected :error/category :reuse/environment-mismatch :expected ... :actual ...
+  :candidates []}.
+
+  Example:
+    ;; index = (reuse/build-index env {:include-ids [id]}), id an axiom-free theorem
+    (reuse/query index env (:rainbow/type (environment/declaration env id)))
+    ;; => {:status :matched :candidates [{:reuse/declaration-id id ...}] :examined 1 :returned 1 ...}"
   ([index checked-environment target] (query index checked-environment target {}))
   ([index checked-environment target policy]
    (let [policy (merge default-policy policy)
@@ -327,7 +379,18 @@
 
   This does not assert that a theorem proves the target. It retrieves only
   policy-eligible declarations sharing type-shape or constant dependencies;
-  prefix synthesis and the kernel remain responsible for every application."
+  prefix synthesis and the kernel remain responsible for every application.
+
+  options holds :limit (default 16) and any policy keys (merged over default-policy). An entry
+  is kept when it shares a constant with target or at least three type-shape concepts, and its
+  universe parameters all occur in target. Returns {:status :matched :candidates [...] :examined
+  n :returned n}, each candidate holding :reuse/declaration-id, :reuse/term, :reuse/score,
+  :reuse/axioms and :reuse/source; an environment other than the index's gives the same
+  :reuse/environment-mismatch rejection as `query`.
+
+  Example:
+    (reuse/query-related index env target {:limit 4})
+    ;; => {:status :matched :candidates [...] :examined ... :returned ...}"
   ([index checked-environment target]
    (query-related index checked-environment target {}))
   ([index checked-environment target {:keys [limit] :as options}]

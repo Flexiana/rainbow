@@ -30,7 +30,17 @@
 (def default-checkpoint "artifacts/ahof/d63-eligibility-traces/checkpoint.edn.gz")
 
 (defn environment
-  "The checkpoint (replayed by the kernel) with the LP duality and signed-order modules."
+  "The checkpoint (replayed by the kernel) with the LP duality and signed-order modules.
+
+  path names a checkpoint (default default-checkpoint, relative to the Rainbow directory).
+  Returns the environment certify and steps check against; throws an ex-info \"checkpoint did not
+  replay: <path>\" carrying :result (the replay result without its environment) when the
+  checkpoint is missing or does not replay.
+
+  Example:
+    (:status (lp/certify (lp-view/environment)
+                         {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]}))
+    ;; => :certified"
   ([] (environment default-checkpoint))
   ([path] (let [r (checkpoint/load-checkpoint path)]
             (when-not (= :replayed (:status r)) (throw (ex-info (str "checkpoint did not replay: " path) {:result (dissoc r :environment)})))
@@ -60,7 +70,18 @@
 
 (defn steps
   "Every comparison of the certificate, each decided by the kernel on its own, for an instance in
-  standard form (maximize, <= rows), plus the negative controls."
+  standard form (maximize, <= rows), plus the negative controls.
+
+  instance is the LP merged with its certificate, {:matrix :capacities :margins :plan :prices},
+  every field a vector. Returns {:rows [..] :columns [..] :primal-objective :dual-objective
+  :objectives-equal :gap :controls}: one map per row and per column, each comparison a kernel
+  verdict {:kernel :checked} or {:kernel :rejected :category ..} (with :value, the rational as
+  text, for an equality to a number); :gap is dual minus primal objective as text; :controls are
+  the same checks with a number off by one, which must come back :rejected.
+
+  Example:
+    (lp-view/steps env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]})
+    ;; => {:rows [{:index 0 ...} {:index 1 ...}] :columns [{:index 0 ...} {:index 1 ...}] :gap \"0\" ...}"
   [env {:keys [matrix capacities margins plan prices] :as instance}]
   (let [{:keys [x y b c row-activity dual-price objective dual-objective]} (#'lp/instance-terms instance)
         sadd #(call 'signed/add %1 %2) sneg #(call 'signed/negate %)
@@ -107,7 +128,16 @@
   page text; in the certificate file, anything but :plan :prices :equality-prices; in an entry of
   :variables, anything but :name :label. The message names the key and the nearest known one, and
   a key that belongs in the other file says so. (An unknown key inside an equality is refused by
-  shape-problem, which checked-data calls next.)"
+  shape-problem, which checked-data calls next.)
+
+  instance and certificate are the two files' EDN maps. The refusal is {:status :rejected
+  :error/category :lp-certificate/unknown-key :key :nearest :message}.
+
+  Example:
+    (lp-view/unknown-key-problem {:sence :minimize :matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1]}
+                                 {:plan [3 0] :prices [0 2]})
+    ;; => {:status :rejected :error/category :lp-certificate/unknown-key :key :sence :nearest :sense
+    ;;     :message \"unknown instance key :sence; did you mean :sense?\"}"
   [instance certificate]
   (let [instance-known (into lp/instance-keys page-keys)
         problem (fn [what m known other other-file]
@@ -129,7 +159,16 @@
   when the shape is wrong (rainbow.or.lp-certificate/shape-problem): a plan or price vector of the
   wrong length or an entry that is not an exact rational is refused before anything is checked or
   written, never shown as certified. A key lp-view does not read is refused the same way, naming it
-  and the nearest known key (unknown-key-problem, B-20261104-1)."
+  and the nearest known key (unknown-key-problem, B-20261104-1).
+
+  Returns the merged map {:matrix :capacities :margins :plan :prices}, with :sense :equalities
+  :equality-prices when given, every vector a Clojure vector; the page text is left out. The
+  thrown ex-info carries the refusal's data and :lp-view/refused :unknown-key or :shape.
+
+  Example:
+    (lp-view/checked-data {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :title \"E06\"}
+                          {:plan [3 0] :prices [0 2]})
+    ;; => {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]}"
   [instance certificate]
   (when-let [problem (unknown-key-problem instance certificate)]
     (throw (ex-info (:message problem) (assoc (dissoc problem :status) :lp-view/refused :unknown-key))))
@@ -143,7 +182,14 @@
   "The page's text for the n columns: one {:name :label} of strings per column. The instance file's
   :variables are taken in order (a missing :name is x<j>, a missing :label is empty); a column they
   do not describe is x<j> with an empty label. The page lists only the labels that are not empty,
-  so an instance without labels shows no legend."
+  so an instance without labels shows no legend.
+
+  given is the instance's :variables (nil or anything not sequential reads as none); n is the
+  number of columns. Returns a vector of n maps; x<j> counts from 1.
+
+  Example:
+    (lp-view/page-variables [{:name \"chairs\"}] 2)
+    ;; => [{:name \"chairs\" :label \"\"} {:name \"x2\" :label \"\"}]"
   [given n]
   (let [given (if (sequential? given) (vec given) [])]
     (vec (for [j (range n) :let [v (get given j)]]
@@ -152,13 +198,31 @@
 
 (defn page-constraints
   "The page's text for the m rows, one string per row: the instance file's :constraints in order,
-  then \"Row <i>\" for the rows they do not describe."
+  then \"Row <i>\" for the rows they do not describe.
+
+  given is the instance's :constraints (nil or anything not sequential reads as none); m is the
+  number of rows. Returns a vector of m strings; <i> counts from 1, and extra entries are dropped.
+
+  Example:
+    (lp-view/page-constraints [\"wood\"] 3)
+    ;; => [\"wood\" \"Row 2\" \"Row 3\"]"
   [given m]
   (let [given (if (sequential? given) (vec given) [])]
     (vec (for [i (range m)] (if (< i (count given)) (str (given i)) (str "Row " (inc i)))))))
 
 (defn example
-  "The viewer's data for one instance and certificate: certify's verdict and the step-by-step check."
+  "The viewer's data for one instance and certificate: certify's verdict and the step-by-step check.
+
+  env is the checking environment (environment); instance and certificate are the files' maps.
+  Returns {:id \"certificate\" :kind :optimality :title :story :source :objective-label :variables
+  :constraints :instance :certify :steps}: :instance is the standard form with every number as
+  text (and a :note when it differs from the input), :certify is certify's verdict {:status
+  :objective :sense :kernel-category :message :refused-by :declarations :audit-id :milliseconds},
+  :steps is steps on the standard form. Throws as checked-data does on a bad key or shape.
+
+  Example:
+    (lp-view/example env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1]} {:plan [3 0] :prices [0 2]})
+    ;; => {:id \"certificate\" :kind :optimality :certify {:status :certified :objective \"6\" ...} :steps {...} ...}"
   [env instance certificate]
   (let [checked (checked-data instance certificate)
         standard (#'lp/standard-form checked)
@@ -179,13 +243,25 @@
                              "This is the form the checker proves things about."))}
      :certify {:function "rainbow.or.lp-certificate/certify" :status (:status result) :objective (some-> (:objective result) q)
                :sense (:sense result) :kernel-category (some-> (:kernel/category result) str) :message (when (= :rejected (:status result)) (:message result))
+               ;; B-20261103-2: the cost estimate refuses before the kernel sees the certificate
+               :refused-by (when (= :rejected (:status result))
+                             (if (= :lp-certificate/predicted-over-budget (:error/category result)) "estimate" "kernel"))
                :declarations (vec (for [[nm {:keys [id status axioms]}] (:declarations result)]
                                     {:name (str nm) :id (str id) :status status :axioms (mapv str axioms)}))
                :audit-id (:audit/id result) :milliseconds ms}
      :steps (steps env standard)}))
 
 (defn view-data
-  "The data the LP Certificate Viewer reads."
+  "The data the LP Certificate Viewer reads.
+
+  Arguments as for example. Returns {:generated-by \"lein lp-view\" :generated <time> :theorems
+  {:optimality {:name :axioms}} :examples [<example>]}. Throws an ex-info \"negative control
+  accepted: <label>; nothing written\" when the kernel accepts one of the negative controls.
+
+  Example:
+    (lp-view/view-data env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1]} {:plan [3 0] :prices [0 2]})
+    ;; => {:generated-by \"lein lp-view\" :theorems {:optimality {:name \"optimization/signed-lp-optimality-certificate-on\" ...}}
+    ;;     :examples [{:id \"certificate\" :certify {:status :certified ...} ...}] ...}"
   [env instance certificate]
   (let [e (example env instance certificate)]
     (doseq [[label c] (:controls (:steps e))]
@@ -194,6 +270,83 @@
      :theorems {:optimality {:name "optimization/signed-lp-optimality-certificate-on"
                              :axioms (mapv str (kernel/axioms env 'optimization/signed-lp-optimality-certificate-on))}}
      :examples [e]}))
+
+(defn first-failing-step
+  "nil, or the first comparison of an example's :steps that the kernel refused, as one line of text,
+  in the order of the page's step-by-step check: a row over its capacity, a negative plan entry, a
+  column whose price does not cover its margin, a negative price, then unequal objectives. Rows are
+  numbered from 1 and columns are named as on the page (B-20261105-8).
+
+  Takes one example map (an element of view-data's :examples; its :steps and :variables are read).
+  Returns nil when no comparison was refused, else one of:
+    \"row i, use a <= capacity c\"            \"plan x = v >= 0\"
+    \"x, column price p >= margin m\"         \"row i, price yi = v >= 0\"
+    \"objective, plan value a = bound b (gap g)\"
+
+  Example (env: environment; row 2 is over its capacity, as in view_lp_test):
+    (lp-view/first-failing-step
+      (first (:examples (lp-view/view-data env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 1]}
+                                           {:plan [4 0] :prices [1 1]}))))
+    ;; => \"row 2, use 4 <= capacity 3\""
+  [{:keys [steps variables]}]
+  (let [refused? #(not= :checked (:kernel %))
+        column (fn [j] (or (:name (get variables j)) (str "x" (inc j))))]
+    (or (some (fn [{:keys [index activity capacity within-capacity]}]
+                (when (refused? within-capacity)
+                  (str "row " (inc index) ", use " (:value activity) " <= capacity " capacity)))
+              (:rows steps))
+        (some (fn [{:keys [index plan plan-nonnegative]}]
+                (when (refused? plan-nonnegative)
+                  (str "plan " (column index) " = " plan " >= 0")))
+              (:columns steps))
+        (some (fn [{:keys [index margin column-price covers-margin]}]
+                (when (refused? covers-margin)
+                  (str (column index) ", column price " (:value column-price) " >= margin " margin)))
+              (:columns steps))
+        (some (fn [{:keys [index price price-nonnegative]}]
+                (when (refused? price-nonnegative)
+                  (str "row " (inc index) ", price y" (inc index) " = " price " >= 0")))
+              (:rows steps))
+        (when (and (:objectives-equal steps) (refused? (:objectives-equal steps)))
+          (str "objective, plan value " (get-in steps [:primal-objective :value]) " = bound "
+               (get-in steps [:dual-objective :value]) " (gap " (:gap steps) ")")))))
+
+(defn certify-line
+  "The certify part of lp-view's last line, from the page's :certify map: the objective when
+  certified; otherwise the refusal's category and message, and for a refusal by the cost estimate
+  (B-20261103-2) that the kernel never saw it and how to have the kernel decide. Given the example
+  too, a kernel refusal leads with the first comparison that fails (first-failing-step,
+  B-20261105-8: the kernel category alone, such as :kernel/type-mismatch, reads like an internal
+  error).
+
+  Takes the :certify map of an example ({:status :objective :kernel-category :message :refused-by})
+  and, optionally, the example itself (the one-argument arity passes nil). Returns one line of
+  text, blank parts left out:
+    \"certify: certified <objective>\"
+    \"certify: rejected -- first failing step: <step> -- kernel category <category> (<message>)\"
+        (a kernel refusal, the example given)
+    \"certify: rejected <category> <message>\"  (otherwise; the cost estimate's refusal says more)
+
+  Example:
+    (lp-view/certify-line {:status :certified :objective \"6\"})
+    ;; => \"certify: certified 6\""
+  ([certified] (certify-line certified nil))
+  ([{:keys [status objective kernel-category message refused-by]} example]
+   (let [step (when (and example (= :rejected status) (not= "estimate" refused-by)) (first-failing-step example))]
+     (string/join
+      " " (remove string/blank?
+                  (cond
+                    (= "estimate" refused-by)
+                    ["certify: rejected by the cost estimate, before the kernel checked it --" message
+                     "-- lp-view runs certify with its default budget and cannot change it; to have the kernel decide,"
+                     "call (rainbow.or.lp-certificate/certify env data {:preflight? false}) from the library."]
+                    step
+                    ["certify: rejected -- first failing step:" step
+                     (when (or kernel-category (not (string/blank? message)))
+                       (str "--" (when kernel-category (str " kernel category " kernel-category))
+                            (when-not (string/blank? message) (str " (" message ")"))))]
+                    :else
+                    [(str "certify: " (name status)) (when (= :certified status) objective) kernel-category message]))))))
 
 (def ^:private unknown-key-check
   (str "Check the spelling: the instance keys are :matrix :capacities :margins, optionally :sense and "
@@ -238,7 +391,14 @@
 (defn usage-problem
   "What is wrong with an lp-view command line, or nil: more than three positional arguments, an
   unknown option, --checkpoint without a path or given twice (B-20261031-2: an unknown option was
-  ignored, so a misspelt --checkpoint certified against the default checkpoint)."
+  ignored, so a misspelt --checkpoint certified against the default checkpoint).
+
+  args are the command-line strings after `lein lp-view`. Returns the problem as a string, or
+  nil. (No certificate named is not reported here; run prints the usage line for it.)
+
+  Example:
+    (lp-view/usage-problem [\"instance.edn\" \"certificate.edn\" \"out\" \"--ofline\"])
+    ;; => \"unknown option --ofline (the options are --checkpoint <path> and --offline)\""
   [args]
   (let [[pos] (view/parse-args args #{"--offline"})]
     (or (when (> (count pos) 3)
@@ -260,7 +420,17 @@
   certified, 1 refused or failed, 2 usage). A usage error (no certificate named, an extra argument,
   an unknown option, --checkpoint without a path) prints what is wrong and the usage line, and checks
   nothing. A file that is missing or not EDN, data of the wrong shape and a checkpoint that does not
-  replay each print one FAIL line saying what to check, and nothing is written."
+  replay each print one FAIL line saying what to check, and nothing is written.
+
+  args are <instance.edn> <certificate.edn> [out-dir, default \"lp-view\"] [--checkpoint path]
+  [--offline]. When the certificate is checked, certified or not, it writes out-dir/index.html and
+  out-dir/lp-view.json and prints `wrote <out-dir>/index.html and lp-view.json; ` followed by
+  certify-line of the certify map and the example (a kernel refusal names its first failing step).
+
+  Example:
+    (lp-view/run [\"instance.edn\"])
+    ;; prints the usage line
+    ;; => 2"
   [args]
   (let [[[instance-path certificate-path out] opts] (view/parse-args args #{"--offline"})
         problem (usage-problem args)]
@@ -286,12 +456,13 @@
                         (catch Exception e
                           (throw (failure (str instance-path " " certificate-path) (or (.getMessage e) (.getName (class e)))
                                           "Nothing was written; check the instance and certificate files."))))
-              {:keys [status objective kernel-category]} (:certify (first (:examples data)))]
+              example (first (:examples data))
+              {:keys [status] :as certified} (:certify example)]
           (try (view/write-page! out "scripts/lp-view.html" "lp-view.json" data (:offline opts))
                (catch Exception e
                  (throw (failure (str "-> " out) (or (.getMessage e) (.getName (class e)))
                                  "Check that the output directory is writable, and run lp-view from the Rainbow directory (it reads scripts/lp-view.html)."))))
-          (println "wrote" (str out "/index.html") "and lp-view.json; certify:" (name status) (or objective kernel-category ""))
+          (println "wrote" (str out "/index.html") (str "and lp-view.json; " (certify-line certified example)))
           (if (= :certified status) 0 1))
         (catch clojure.lang.ExceptionInfo e
           (if-let [{:keys [what why check]} (:lp-view/fail (ex-data e))]
@@ -303,7 +474,22 @@
                    "-- Check the instance, certificate and --checkpoint arguments.")
           1)))))
 
-(defn -main [& args]
+(defn -main
+  "The `lein lp-view` command (`lein run -m rainbow.view.lp`): runs run on the command-line
+  arguments and exits the JVM with its code, after shutting down the agent thread pools.
+
+  The arguments are <instance.edn> <certificate.edn> [out-dir, default lp-view] [--checkpoint
+  path, default default-checkpoint] [--offline]. It writes out-dir/index.html and
+  out-dir/lp-view.json and prints one `wrote ...; certify: ...` line. Exit 0 when the certificate
+  is certified, 1 when it is refused (the page is still written) or an input fails (one FAIL
+  lp-view line, nothing written), 2 on a usage error (the usage line). Never returns.
+
+  Example:
+    ;; instance.edn: {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1]}
+    ;; certificate.edn: {:plan [3 0] :prices [0 2]}
+    lein lp-view instance.edn certificate.edn
+    ;; => prints wrote lp-view/index.html and lp-view.json; certify: certified 6; exit 0"
+  [& args]
   (let [code (run args)]
     (shutdown-agents)
     (System/exit code)))

@@ -6,8 +6,8 @@ from the repository root.
 
 ## 1. The kernel — what you have to trust
 
-`src/rainbow/kernel.clj` (1,272 lines), with `term.clj`, `environment.clj` and
-`canonical.clj`: 1,706 lines in all. The functions that matter:
+`src/rainbow/kernel.clj` (1,274 lines), with `term.clj`, `environment.clj` and
+`canonical.clj`: 1,712 lines in all. The functions that matter:
 
 | function | what it does |
 |---|---|
@@ -131,6 +131,10 @@ lein verify rainbow.math.finite.markov-ergodic-uniqueness
 
 ## Where to go next
 
+- [`first-proof.md`](first-proof.md): prove theorems of your own at the REPL with
+  the proof search and tactics, instead of writing proof terms like the ones above.
+- [`explore.md`](explore.md) and [`lp-view.md`](lp-view.md): the Proof Explorer
+  page and the LP Certificate Viewer.
 - [`corpus.md`](corpus.md): every proof module, by topic, with its one-line
   description.
 - [`maturity-levels.md`](maturity-levels.md): what a result does and does not

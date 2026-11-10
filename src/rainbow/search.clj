@@ -52,7 +52,16 @@
   (let [runtime (Runtime/getRuntime)]
     (max 0 (long (/ (- (.totalMemory runtime) (.freeMemory runtime)) 1048576)))))
 
-(defn goal-hash [environment goal]
+(defn goal-hash
+  "Content id of a goal up to definitional unfolding and binder names: digests the environment id
+  and the kernel normal forms of the goal's context types and target, so alpha-equivalent goals
+  share a hash. Remembered per environment. Returns a \"sha256:...\" string; attempt-key and the
+  failure cache key on it.
+
+  Example:
+    (search/goal-hash env (proof/current-goal state))
+    ;; => \"sha256:...\""
+  [environment goal]
   (proof/memoized
    ::goal-hash environment [(mapv :goal/type (:goal/context goal)) (:goal/target goal)]
    #(canonical/content-id
@@ -60,7 +69,15 @@
       :context (mapv (fn [local] (proof/normal environment (:goal/type local))) (:goal/context goal))
       :target (proof/normal environment (:goal/target goal))})))
 
-(defn state-hash [state]
+(defn state-hash
+  "Content id of a whole proof state: its environment id, its universe parameters (sorted) and
+  every open goal's context types and target as they stand (not normalized). Returns a
+  \"sha256:...\" string.
+
+  Example:
+    (search/state-hash state)
+    ;; => \"sha256:...\""
+  [state]
   (canonical/content-id
    {:environment (reuse/environment-id (:proof/environment state))
     :universes (vec (sort-by str (:proof/universes state)))
@@ -74,10 +91,29 @@
   [state]
   [(:proof/universes state) (mapv (juxt #(mapv :goal/type (:goal/context %)) :goal/target) (:proof/goals state))])
 
-(defn attempt-key [goal-hash step]
+(defn attempt-key
+  "Content id of trying search step STEP (a step map such as {:tactic :exact :term ...}) on the
+  goal with hash GOAL-HASH (from goal-hash). prove skips a step whose key is in its failure set.
+  Returns a \"sha256:...\" string.
+
+  Example:
+    (search/attempt-key (search/goal-hash env goal) {:tactic :intro})
+    ;; => \"sha256:...\""
+  [goal-hash step]
   (canonical/content-id {:goal/hash goal-hash :strategy step}))
 
-(defn failure-keys [attempts]
+(defn failure-keys
+  "The attempt-keys of the attempts whose :result is :failure (attempts with :success, :progress
+  or :no-progress are left out), as a set. Pass it as :known-failures to a later prove so it does
+  not repeat them.
+
+  Example:
+    ;; h a goal hash, step and other step maps
+    (= (search/failure-keys [{:result :failure :goal/hash h :strategy step}
+                             {:result :progress :goal/hash h :strategy other}])
+       #{(search/attempt-key h step)})
+    ;; => true"
+  [attempts]
   (into #{}
         (keep (fn [attempt]
                 (when (= :failure (:result attempt))
@@ -1153,7 +1189,7 @@
                      :score (:reuse/score candidate)
                      :source :premise-theorem-reuse}
                     extra)
-        probe (tactic/run state (tactic/apply (:term step) {:independent-only? true}))]
+        probe (tactic/run* state (tactic/apply (:term step) {:independent-only? true}))]
     (when-not (contains? #{:failure :no-progress} (:status probe))
       step)))
 
@@ -1395,7 +1431,22 @@
      :telemetry metrics}))
 
 (defn prove
-  "Breadth-first proof search. Its only success path is tactic reconstruction plus kernel checking."
+  "Breadth-first proof search. Its only success path is tactic reconstruction plus kernel checking.
+
+  state is a proof state (from proof/start); budget is merged over default-budget and may also
+  hold :cpu-ms, :memory-mb, :cancelled? (a function), :known-failures (attempt-keys to skip),
+  :reuse-index, :reuse-policy and :progress! (called with the frontier and counters). Returns the
+  proving tactic result {:status :proved :proof {:proof/term ...} :kernel {:status :checked ...}
+  ...} plus :attempts and :telemetry, or {:status :blocked :reason r :remaining [{:goal-hash
+  :target :context} ...] :dominant-failures [{:class :count} ...] :attempts [...] :telemetry
+  {...}} with r one of :cancelled :cpu-budget :memory-budget :frontier-exhausted :state-budget
+  :wall-budget.
+
+  Example:
+    ;; target: forall A B : Prop, A and B -> B and A, elaborated in env
+    (search/prove (:state (proof/start env target))
+                  {:states 256 :depth 32 :wall-ms 2000 :native-logic-focus? true :native-logic-prune? true})
+    ;; => {:status :proved :kernel {:status :checked ...} :proof {:proof/term ...} ...}"
   ([state] (prove state default-budget))
   ([state budget]
    (let [{:keys [states depth wall-ms cpu-ms memory-mb cancelled?
@@ -1464,7 +1515,7 @@
                         (if (or (contains? attempted key) (not (admit [(:term step) (:template step)])))
                           (update acc :skipped inc)
                           (let [before (System/nanoTime)
-                                result (tactic/run current (compile-step step))
+                                result (tactic/run* current (compile-step step))
                                 cost (long (/ (- (System/nanoTime) before) 1000000))
                                 record (attempt-record step result cost hash)
                                 failed? (contains? #{:failure :no-progress} (:status result))]

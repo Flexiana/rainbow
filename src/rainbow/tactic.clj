@@ -1,8 +1,10 @@
 (ns rainbow.tactic
   "Untrusted proof-state transformations. Success is always reconstructed by the kernel."
   (:refer-clojure :exclude [apply repeat])
-  (:require [rainbow.environment :as environment]
+  (:require [clojure.string :as string]
+            [rainbow.environment :as environment]
             [rainbow.proof :as proof]
+            [rainbow.render :as render]
             [rainbow.term :as term]))
 
 (defn- no-goal [state tactic]
@@ -13,7 +15,19 @@
     (operation goal)
     (no-goal state tactic)))
 
-(defn exact [expression]
+(defn exact
+  "Tactic: close the focused goal with the core term EXPRESSION when the kernel checks it against
+  the goal's target in the goal's context. Returns a function of a proof state. That function
+  returns {:status :progress :state ... :goals ... :event {:event/tactic :exact ...}} when other
+  goals remain, {:status :proved :proof ... :state ... :kernel ...} when this was the last goal
+  (after the terminal kernel check), or {:status :failure :state state :failure ...} with
+  :failure/category :tactic/type-mismatch (detail {:term expression :kernel verdict}), or
+  :tactic/no-goal when the state has no goal.
+
+  Example (state: the polymorphic identity Pi (A : Sort u), A -> A after two intros):
+    (tactic/run state (tactic/exact [:bound 0]))
+    ;; => {:status :proved :proof {...} ...}"
+  [expression]
   (fn [state]
     (focused
      state :exact
@@ -42,6 +56,16 @@
                     (merge {:event/tactic :intro :event/name (:goal/name local)} event))))
 
 (defn intro
+  "Tactic: introduce the outermost Pi binder of the focused goal's target as a local named NAME
+  (default: h followed by the state's :proof/next-id, e.g. h1). A target that is not syntactically
+  a Pi is normalized first. Returns a function of a proof state; that function returns
+  {:status :progress :state ... :goals [new-goal ...] :event {:event/tactic :intro :event/name name}}
+  (the new goal \"g-N\" has the binder's body as target and the local prepended to its context),
+  or a failure with :tactic/target-not-pi (detail {:target original-target}) or :tactic/no-goal.
+
+  Example (state: a fresh proof/start state whose target is a Pi, goal \"g-0\"):
+    (tactic/run state (tactic/intro 'A))
+    ;; => {:status :progress :goals [{:goal/id \"g-1\" ...}] ...}"
   ([] (intro nil))
   ([name]
    (fn [state]
@@ -62,7 +86,17 @@
 
   Search may obtain this view by weak-head unfolding a reducible definition.
   The view must be definitionally equal to the actual goal, and the final proof
-  is still reconstructed and checked against the original target."
+  is still reconstructed and checked against the original target.
+
+  Takes PI-TARGET (a [:pi ...] core term) and an optional local NAME. Returns a function of a proof
+  state; that function returns the same {:status :progress ...} result as intro (its event also
+  carries :event/focused-target), or a failure tagged :failure/tactic :intro with
+  :tactic/target-not-pi (PI-TARGET is no Pi), :tactic/focused-target-mismatch (PI-TARGET is not
+  convertible with the goal's target) or :tactic/no-goal.
+
+  Example (state: any state with a focused goal):
+    (tactic/run state (tactic/intro-from [:sort [:zero]]))
+    ;; => {:status :failure :failure {:failure/category :tactic/target-not-pi ...} ...}"
   ([pi-target] (intro-from pi-target nil))
   ([pi-target name]
    (fn [state]
@@ -84,7 +118,17 @@
             :else
             (introduce state goal pi-target name {:event/focused-target pi-target}))))))))
 
-(defn assumption []
+(defn assumption
+  "Tactic: close the focused goal with the innermost local of its context whose type the kernel
+  accepts for the target (locals whose normal form certainly differs are skipped without a kernel
+  check), via exact. Takes no arguments; returns a function of a proof state. That function returns
+  exact's :progress or :proved result, or a failure with :tactic/no-matching-assumption (detail
+  {:target ... :context [local types]}) or :tactic/no-goal.
+
+  Example (state: the polymorphic identity Pi (A : Sort u), A -> A after intro 'A and intro 'x):
+    (tactic/run state (tactic/assumption))
+    ;; => {:status :proved :kernel {:status :checked ...} ...}"
+  []
   (fn [state]
     (focused
      state :assumption
@@ -112,7 +156,15 @@
 (defn- apply-arguments [function arguments]
   (reduce term/application function arguments))
 
-(defn beta-head [expression]
+(defn beta-head
+  "Reduces the head of the core term EXPRESSION: substitutes every head let (zeta) and every beta
+  redex whose function reduces to a lambda, until the head is neither. Arguments are left as they
+  are; no definition is unfolded. Returns the reduced term (EXPRESSION itself when nothing reduces).
+
+  Example:
+    (tactic/beta-head [:app [:lam [:sort [:zero]] [:bound 0] :explicit] [:bound 3]])
+    ;; => [:bound 3]"
+  [expression]
   (loop [current expression]
     (case (first current)
       :let (recur (term/instantiate (nth current 3) (nth current 2)))
@@ -124,7 +176,15 @@
 
 (defn unfold-head
   "Beta and reducible-definition unfolding at the head (at most 16 steps), stopping at a head
-  constant in `protected`. Untrusted focusing; the kernel still checks every term."
+  constant in `protected`. Untrusted focusing; the kernel still checks every term.
+
+  Only a :definition with a value and :reducible or :semireducible transparency is unfolded.
+  Takes an environment, a core term and a set of protected declaration ids; returns the resulting
+  core term (EXPRESSION after beta-head when nothing unfolds).
+
+  Example (env: any environment; no constant head, so only beta applies):
+    (tactic/unfold-head env [:app [:lam [:sort [:zero]] [:bound 0] :explicit] [:bound 2]] #{})
+    ;; => [:bound 2]"
   [environment expression protected]
   (loop [current (beta-head expression) remaining 16]
     (let [[head arguments] (application-spine current)
@@ -170,7 +230,18 @@
                   [(second motive) (term/shift (nth premise 2) -1) (term/shift (nth conclusion 2) -2)]])
                (catch clojure.lang.ExceptionInfo _ nil)))))))
 
-(defn reflexivity []
+(defn reflexivity
+  "Tactic: close a focused goal Eq A l r (seen through beta-head only) whose sides are
+  definitionally equal, by exact with equality/reflexive A l. Takes no arguments; returns a
+  function of a proof state. That function returns exact's :progress or :proved result, or a
+  failure with :tactic/target-not-equality (also when the environment lacks equality/Eq or
+  equality/reflexive), :tactic/sides-not-definitionally-equal (detail {:left :right}) or
+  :tactic/no-goal.
+
+  Example (state: Pi (A : Sort u) (x : A), Eq A x x after two intros):
+    (tactic/run state (tactic/reflexivity))
+    ;; => {:status :proved :kernel {:status :checked ...} ...}"
+  []
   (fn [state]
     (focused
      state :reflexivity
@@ -224,7 +295,17 @@
   "Rewrites the goal with h : Eq A l r (Leibniz equality: h P : P l -> P r). :forward, the
   default, replaces occurrences of r in the goal by l (goal P r becomes P l); :backward replaces
   l by r (the goal-side reading of Lean's rw [h]). A failure for want of an occurrence reports
-  whether the other direction has one."
+  whether the other direction has one.
+
+  Takes the equality proof term and an optional {:direction :forward|:backward}. Returns a function
+  of a proof state; that function returns {:status :progress ...} with one new goal (the rewritten
+  target; event keys :event/equality :event/direction :event/occurrences), or a failure with
+  :tactic/invalid-rewrite-direction, :tactic/not-equality-proof, :tactic/no-rewrite-occurrence
+  (detail carries :other-direction-occurs?), :tactic/motive-construction-failed or :tactic/no-goal.
+
+  Example (state: equality/substitution after six intros, h : Eq A x y at [:bound 2]):
+    (tactic/run state (tactic/rewrite [:bound 2]))
+    ;; => {:status :progress ...}"
   ([equality-proof] (rewrite equality-proof {:direction :forward}))
   ([equality-proof {:keys [direction] :or {direction :forward}}]
    (fn [state]
@@ -335,7 +416,18 @@
               {:status :dependent :type current :domains domains}
               (recur shifted (dec remaining) (conj domains (second head))))))))))
 
-(defn induction [expression]
+(defn induction
+  "Tactic: case split on EXPRESSION, a term of an inductive type, by applying that type's recursor
+  with the motive obtained by abstracting EXPRESSION's occurrences in the focused target. Returns a
+  function of a proof state; that function returns {:status :progress ...} with one new goal per
+  constructor (paths (conj path index)), event {:event/tactic :induction :event/expression ...
+  :event/cases n}, or a failure with :tactic/cannot-infer-induction-expression, :tactic/not-inductive,
+  :tactic/goal-not-a-type, :tactic/cannot-build-induction-cases or :tactic/no-goal.
+
+  Example (state: Pi (n : Nat), Eq Nat n n after intro 'n):
+    (tactic/run state (tactic/induction [:bound 0]))
+    ;; => {:status :progress :event {:event/tactic :induction :event/expression [:bound 0] :event/cases 2} ...}"
+  [expression]
   (fn [state]
     (focused
      state :induction
@@ -472,7 +564,16 @@
 
 (defn apply
   "Applies a lemma, leaving its premises as subgoals. A lemma with dependent binders is
-  instantiated from the goal unless `:independent-only?` (the search's own candidates)."
+  instantiated from the goal unless `:independent-only?` (the search's own candidates).
+
+  Takes the lemma term and an optional {:independent-only? bool}. Returns a function of a proof
+  state; that function returns {:status :progress ...} (or :proved when no premise is left) with
+  one new goal per premise, \"g-N\" ids in premise order, or a failure with :tactic/cannot-infer,
+  :tactic/conclusion-mismatch, :tactic/dependent-apply-unsupported or :tactic/no-goal.
+
+  Example (state: (A -> B -> C) -> A -> B -> C after six intros, f at [:bound 2]; the result has goals A and B):
+    (tactic/run state (tactic/apply [:bound 2]))
+    ;; => {:status :progress ...}"
   ([expression] (apply expression {}))
   ([expression {:keys [independent-only?]}]
   (fn [state]
@@ -547,7 +648,16 @@
 
 (defn refine
   "Refines the focused hole with an explicit partial core term.
-  Template holes are [:hole 0], [:hole 1], ... and targets are explicit core types."
+  Template holes are [:hole 0], [:hole 1], ... and targets are explicit core types.
+
+  [:hole i] becomes the new goal for (nth targets i). Nothing checks the template against the goal
+  here; only the terminal kernel check does. Returns a function of a proof state; that function
+  returns {:status :progress ...} with one new goal per target, or a failure with
+  :tactic/refine-hole-index (a hole index without a target) or :tactic/no-goal.
+
+  Example (state: (A -> B) -> A -> B after four intros, f at [:bound 1], a-type = A; the result has goal A):
+    (tactic/run state (tactic/refine [:app [:bound 1] [:hole 0]] [a-type]))
+    ;; => {:status :progress ...}"
   [template targets]
   (fn [state]
     (focused
@@ -572,22 +682,173 @@
                               (:error/category (ex-data exception))
                               (ex-data exception))))))))
 
-(defn run [state tactic]
-  (tactic state))
+(def ^:private failure-reasons
+  {:tactic/no-goal "there is no open goal"
+   :tactic/not-a-tactic "a tactic is a function of a proof state, built by a constructor such as (tactic/intro)"
+   :tactic/type-mismatch "the term does not have the goal's type"
+   :tactic/target-not-pi "the goal is not a ∀ or →, so there is no binder to introduce"
+   :tactic/focused-target-mismatch "the supplied Pi view is not definitionally equal to the goal"
+   :tactic/no-matching-assumption "no hypothesis in the context has the goal's type"
+   :tactic/target-not-equality "the goal is not an equation equality/Eq A x y"
+   :tactic/sides-not-definitionally-equal "the two sides of the equation are not definitionally equal"
+   :tactic/invalid-rewrite-direction "the direction must be :forward or :backward"
+   :tactic/not-equality-proof "the term given to rewrite does not prove an equation"
+   :tactic/no-rewrite-occurrence "the side to replace does not occur in the goal"
+   :tactic/motive-construction-failed "no rewrite motive could be built from the goal"
+   :tactic/cannot-infer-induction-expression "the kernel could not infer the type of the induction expression"
+   :tactic/not-inductive "the expression's type is not an inductive type"
+   :tactic/goal-not-a-type "the goal is not a type"
+   :tactic/cannot-build-induction-cases "the induction cases could not be built from the recursor"
+   :tactic/cannot-infer "the kernel could not infer the type of the term"
+   :tactic/conclusion-mismatch "the lemma's conclusion does not match the goal"
+   :tactic/dependent-apply-unsupported "the lemma's dependent arguments could not be instantiated from the goal"
+   :tactic/refine-hole-index "the template names a subgoal index that has no target"
+   :tactic/no-choice-succeeded "every alternative failed (their failures are in :failure/detail :failures)"
+   :tactic/goal-not-found "no goal matches the selector"
+   :tactic/empty-calc "calc needs at least one equation"
+   :tactic/calc-step-not-equality "a calc step does not prove an equation"
+   :tactic/calc-endpoint-mismatch "consecutive calc steps do not chain: a right side differs from the next left side"
+   :proof/orphan-hole "no goals remain but the proof term still has a hole"
+   :proof/kernel-rejected-terminal "the kernel rejected the finished proof term"})
 
-(defn then [first-tactic second-tactic]
+(defn- goal-text
+  "The goal as a signature, printed by rainbow.render: constants by alias, the context's
+  hypotheses as the first binders under their names. Nil when it cannot be rendered."
+  [state goal]
+  (try
+    (let [closed (reduce (fn [body {:goal/keys [name type mode]}]
+                           [:pi type body (or mode :explicit) name])
+                         (:goal/target goal)
+                         (:goal/context goal))
+          {:keys [text legend]}
+          (render/declaration-statement (:proof/environment state)
+                                        {:rainbow/type closed
+                                         :rainbow/universes (vec (sort-by str (:proof/universes state)))}
+                                        (symbol (:goal/id goal)))]
+      (string/join "\n" (cons text (for [[sign meaning] legend] (str "  -- " sign "  " meaning)))))
+    (catch Throwable _ nil)))
+
+(defn failure-message
+  "One readable account of a tactic failure: what failed, why, and the focused goal of the
+  failure's state named by alias (not by de Bruijn indices and content hashes).
+
+  STATE is the failure's :state (may be nil) and the second argument its :failure map
+  {:failure/category :failure/tactic :failure/detail}. Returns a string: \"<tactic> failed
+  (<category>): <reason>.\", then \" Kernel: <message>.\" when the detail carries a kernel message,
+  then, when STATE has a focused goal, \"Goal <id>:\" (or \"Goal <id> (its n hypotheses are the first
+  binders):\") and the goal printed by rainbow.render with its legend lines. For
+  :tactic/not-a-tactic it names the value given and, for a keyword or symbol naming a public
+  constructor, says to call it; for a nil STATE it says the proof state is nil.
+
+  Example (state: a fresh proof/start state for equality/substitution, as in
+  tactic_failure_message_test; reflexivity fails on it):
+    (tactic/failure-message state (:failure (tactic/run* state (tactic/reflexivity))))
+    ;; => \"reflexivity failed (:tactic/target-not-equality): the goal is not an equation equality/Eq A x y.\nGoal g-0:\n...\""
+  [state {:failure/keys [category tactic detail]}]
+  (let [value (:value detail)
+        constructor (when (or (keyword? value) (symbol? value))
+                      (get (ns-publics 'rainbow.tactic) (symbol (name value))))
+        reason (cond
+                 (= :tactic/not-a-tactic category)
+                 (str "tactic/run was given " (pr-str value)
+                      (when (some? value) (str " (a " (.getName ^Class (class value)) ")"))
+                      ", not a tactic; " (failure-reasons category)
+                      (when constructor (str "; call (tactic/" (name value) ")")))
+
+                 (and (= :tactic/no-goal category) (nil? state))
+                 "the proof state is nil; pass the :state of a proof/start or tactic/run result"
+
+                 :else
+                 (str (or (failure-reasons category) (str "failure " (pr-str category)))
+                      (when (= :tactic/no-rewrite-occurrence category)
+                        (if (:other-direction-occurs? detail)
+                          "; the other side does occur: try the other :direction"
+                          "; neither side occurs"))))
+        kernel-message (or (get-in detail [:kernel :message]) (get-in detail [:cause :message]))
+        goal (when (map? state) (proof/current-goal state))
+        context-size (count (:goal/context goal))]
+    (str (name (or tactic :tactic)) " failed (" (pr-str category) "): " reason "."
+         (when kernel-message (str " Kernel: " kernel-message "."))
+         (when goal
+           (str "\nGoal " (:goal/id goal)
+                (if (pos? context-size)
+                  (str " (its " context-size (if (= 1 context-size) " hypothesis is the first binder" " hypotheses are the first binders") "):\n")
+                  ":\n")
+                (or (goal-text state goal) "  (the goal could not be rendered)"))))))
+
+(defn run*
+  "Runs `tactic` on `state` and returns its result as data, without :failure/message. A value
+  that is not a function is refused with :tactic/not-a-tactic. For loops that count failures
+  rather than read them (the search); everyone else calls `run`.
+
+  Returns the tactic's result map ({:status :progress|:proved|:failure|:no-progress ...}) or, when
+  TACTIC is not a function (fn?), {:status :failure :state state :failure {:failure/category
+  :tactic/not-a-tactic :failure/tactic :run :failure/detail {:value tactic :class <its class name,
+  or nil>}}}. The combinators (then, choice, repeat, focus, all-goals) run their tactics through it.
+
+  Example (state: any proof state):
+    (:failure (tactic/run* state :intro))
+    ;; => {:failure/category :tactic/not-a-tactic :failure/tactic :run :failure/detail {:value :intro :class \"clojure.lang.Keyword\"}}"
+  [state tactic]
+  (if (fn? tactic)
+    (tactic state)
+    (proof/fail-result state :run :tactic/not-a-tactic
+                       {:value tactic :class (when (some? tactic) (.getName ^Class (class tactic)))})))
+
+(defn run
+  "Runs `tactic`, a function of a proof state such as (intro) or (exact term), on `state`. A
+  failure carries, besides :failure/category :failure/tactic :failure/detail, a
+  :failure/message naming the focused goal by alias.
+
+  Returns run*'s result map ({:status :progress|:proved|:failure|:no-progress ...}); a :failure
+  result whose failure map has no message yet gets one from failure-message (only the outermost
+  failure: those collected inside a combinator stay data). A value that is not a tactic, such as
+  :intro or nil, is refused with :tactic/not-a-tactic (its message says to call (tactic/intro)), and
+  STATE is returned unchanged. With a nil STATE the goal tactics fail with :tactic/no-goal and the
+  message says the proof state is nil.
+
+  Example (state: a fresh proof/start state whose target is a Pi):
+    (tactic/run state (tactic/intro 'A))
+    ;; => {:status :progress ...}"
+  [state tactic]
+  (let [result (run* state tactic)
+        failure (:failure result)]
+    (if (and (= :failure (:status result)) (map? failure) (not (contains? failure :failure/message)))
+      (assoc-in result [:failure :failure/message] (failure-message (:state result) failure))
+      result)))
+
+(defn then
+  "Combinator: run FIRST-TACTIC, then SECOND-TACTIC on the state it produced. Returns a function of
+  a proof state; that function returns SECOND-TACTIC's result when FIRST-TACTIC made :progress
+  (a failure then carries the intermediate state), otherwise FIRST-TACTIC's result unchanged
+  (:proved or a failure).
+
+  Example (state: the polymorphic identity Pi (A : Sort u), A -> A, fresh):
+    (tactic/run state (tactic/then (tactic/intro 'A) (tactic/intro 'x)))
+    ;; => {:status :progress ...}"
+  [first-tactic second-tactic]
   (fn [state]
-    (let [first-result (run state first-tactic)]
+    (let [first-result (run* state first-tactic)]
       (if (= :progress (:status first-result))
-        (run (:state first-result) second-tactic)
+        (run* (:state first-result) second-tactic)
         first-result))))
 
-(defn choice [& tactics]
+(defn choice
+  "Combinator: try TACTICS in order on the same state and return the first result whose status is
+  :progress or :proved. Returns a function of a proof state; when none succeeds it returns
+  {:status :failure :state state :failure {:failure/category :tactic/no-choice-succeeded
+  :failure/tactic :choice :failure/detail {:failures [each result's :failure, in order]}}}
+  (a :no-progress result counts as a failure and contributes nil).
+
+  Example (state: the polymorphic identity after intro 'A and intro 'x):
+    (tactic/run state (tactic/choice (tactic/exact [:bound 1]) (tactic/assumption)))
+    ;; => {:status :proved ...}"
+  [& tactics]
   (fn [state]
     (loop [remaining tactics
            failures []]
       (if-let [candidate (first remaining)]
-        (let [result (run state candidate)]
+        (let [result (run* state candidate)]
           (if (contains? #{:progress :proved} (:status result))
             result
             (recur (next remaining) (conj failures (:failure result)))))
@@ -597,10 +858,26 @@
                    :failure/tactic :choice
                    :failure/detail {:failures failures}}}))))
 
-(defn first-success [tactics]
+(defn first-success
+  "Like choice, but takes the tactics as one collection: (first-success [t1 t2]) is (choice t1 t2).
+  Returns a function of a proof state with choice's results.
+
+  Example (state: the polymorphic identity after intro 'A and intro 'x):
+    (tactic/run state (tactic/first-success [(tactic/exact [:bound 1]) (tactic/assumption)]))
+    ;; => {:status :proved ...}"
+  [tactics]
   (clojure.core/apply choice tactics))
 
 (defn repeat
+  "Combinator: run TACTIC again and again on the state it produced until it stops making
+  :progress or :max steps (default 100) have run. Returns a function of a proof state; that
+  function returns a :proved result as is, otherwise {:status :progress|:no-progress :state
+  last-state :steps n} (:no-progress when n is 0) plus :last-failure (the stopping result's
+  :failure) or :reason :repeat/max-reached. The map has no :goals key.
+
+  Example (state: the polymorphic identity Pi (A : Sort u), A -> A, fresh):
+    (tactic/run state (tactic/repeat (tactic/intro) {:max 10}))
+    ;; => {:status :progress :steps 2 ...}"
   ([tactic] (repeat tactic {:max 100}))
   ([tactic {:keys [max] :or {max 100}}]
    (fn [state]
@@ -611,7 +888,7 @@
           :state current
           :steps steps
           :reason :repeat/max-reached}
-         (let [result (run current tactic)]
+         (let [result (run* current tactic)]
            (case (:status result)
              :proved result
              :progress (recur (:state result) (inc steps))
@@ -627,7 +904,16 @@
       (assoc state :proof/goals
              (into [selected] (remove #(= goal-id (:goal/id %)) goals))))))
 
-(defn focus [selector tactic]
+(defn focus
+  "Combinator: move one goal to the front and run TACTIC on it. SELECTOR is a goal id string, an
+  integer index into :proof/goals, or any other function used as a predicate on goal maps (first
+  match). Returns a function of a proof state; that function returns TACTIC's result (its state
+  keeps the new goal order), or a failure with :tactic/goal-not-found (detail {:selector ...}).
+
+  Example (state: a fresh proof/start state whose target is a Pi, goal \"g-0\"):
+    (tactic/run state (tactic/focus \"g-0\" (tactic/intro 'A)))
+    ;; => {:status :progress ...}"
+  [selector tactic]
   (fn [state]
     (let [goals (:proof/goals state)
           selected (cond
@@ -635,10 +921,20 @@
                      (integer? selector) (nth goals selector nil)
                      (ifn? selector) (some #(when (selector %) %) goals))]
       (if selected
-        (run (focus-id state (:goal/id selected)) tactic)
+        (run* (focus-id state (:goal/id selected)) tactic)
         (proof/fail-result state :focus :tactic/goal-not-found {:selector selector})))))
 
-(defn all-goals [tactic]
+(defn all-goals
+  "Combinator: run TACTIC once on each goal present when it starts (new subgoals are not visited;
+  goals already gone are skipped). Returns a function of a proof state; that function returns a
+  :proved result as soon as one occurs, the first result that is neither :progress nor :proved
+  (its state includes the progress made on earlier goals), or {:status :progress|:no-progress
+  :state ... :goals ...} after the last goal.
+
+  Example (state: two premise goals A and B left by apply, both in the context):
+    (tactic/run state (tactic/all-goals (tactic/assumption)))
+    ;; => {:status :proved ...}"
+  [tactic]
   (fn [state]
     (let [original-ids (mapv :goal/id (:proof/goals state))]
       (loop [current state
@@ -646,7 +942,7 @@
              progressed? false]
         (if-let [goal-id (first remaining)]
           (if-let [focused-state (focus-id current goal-id)]
-            (let [result (run focused-state tactic)]
+            (let [result (run* focused-state tactic)]
               (case (:status result)
                 :proved result
                 :progress (recur (:state result) (next remaining) true)
@@ -657,6 +953,14 @@
            :goals (:proof/goals current)})))))
 
 (defn simplify
+  "Tactic: repeat (choice (reflexivity) (rewrite e1) (rewrite e2) ...) over the equality proof
+  terms EQUALITIES (forward rewrites), at most :max times (default 100). Returns a function of a
+  proof state with repeat's results: :proved, or {:status :progress|:no-progress :steps n ...}
+  with :last-failure or :reason :repeat/max-reached (a rewrite cycle stops there).
+
+  Example (state: Pi (A : Sort u) (x : A), Eq A x x after two intros):
+    (tactic/run state (tactic/simplify []))
+    ;; => {:status :proved ...}"
   ([equalities] (simplify equalities {:max 100}))
   ([equalities {:keys [max] :or {max 100}}]
    (repeat (clojure.core/apply choice
@@ -664,7 +968,18 @@
                                        (map rewrite equalities)))
            {:max max})))
 
-(defn calc [equality-proofs]
+(defn calc
+  "Tactic: chain the equality proofs EQUALITY-PROOFS (a = b, b = c, ...) with equality/transitive
+  and close the focused goal with the result. Each step must be an Eq proof whose left side is
+  convertible with the previous right side; the chain's endpoints are not compared with the goal
+  here, only by the terminal kernel check. Returns a function of a proof state; that function
+  returns {:status :progress|:proved ...}, or a failure with :tactic/empty-calc,
+  :tactic/calc-step-not-equality, :tactic/calc-endpoint-mismatch or :tactic/no-goal.
+
+  Example (state: equality/transitive after six intros, the two equalities at [:bound 1], [:bound 0]):
+    (tactic/run state (tactic/calc [[:bound 1] [:bound 0]]))
+    ;; => {:status :proved ...}"
+  [equality-proofs]
   (fn [state]
     (focused
      state :calc

@@ -248,6 +248,37 @@
             (is (= 0 code) text)
             (is (.exists (io/file out "index.html")))))))))
 
+(deftest a-loop-record-for-an-alias-the-checkpoint-already-has-is-not-badged
+  ;; B-20261102-6: install-loop-proofs skips a record whose alias the environment already has, so
+  ;; that theorem is the checkpoint's (here hand-written), not the loop's, and gets no loop badge.
+  (let [dir (tmp-dir "loop-alias") _ (.mkdirs (io/file dir))
+        checkpoint-file (str (io/file dir "small.edn.gz")) _ (spit checkpoint-file "")
+        out (str (io/file dir "page"))
+        prop (term/sort-term [:zero])
+        identity-at-prop {:type (term/pi-term prop (term/pi-term (term/bound 0) (term/bound 1)))
+                          :proof (term/lambda-term prop (term/lambda-term (term/bound 0) (term/bound 0)))}
+        loop-file (str (doto (io/file dir "loop.edn")
+                         (spit (pr-str [{:alias 'logic/polymorphic-identity :how "AI proposal" :proved identity-at-prop}
+                                        {:alias 'loop/identity-at-prop :how "search" :proved identity-at-prop}
+                                        {:alias 'loop/identity-at-prop :how "hand-written" :proved identity-at-prop}]))))]
+    (with-redefs [checkpoint/load-checkpoint (constantly {:status :replayed :environment (direct-term-corpus/build-environment)})]
+      (let [[code text] (run-explore checkpoint-file out "--loop" loop-file "--roots" "logic/polymorphic-identity,loop/identity-at-prop")
+            json (parse-json (slurp (io/file out "data.json")))
+            by-alias (into {} (map (juxt #(get % "alias") identity) (get json "nodes")))
+            hand (by-alias "logic/polymorphic-identity")]
+        (is (= 0 code) text)
+        (testing "the checkpoint's own theorem is not shown with the loop record's provenance"
+          (is (some? hand))
+          (is (nil? (get hand "how")) (pr-str (select-keys hand ["how" "howClass"])))
+          (is (nil? (get hand "howClass")))
+          (is (not-any? #(and (= (get hand "id") (get % "id")) (string/includes? (get % "caption") "proving loop")) (get json "tour"))
+              (pr-str (get json "tour"))))
+        (testing "the proof the kernel added from the loop record is badged with that record's :how, the first one"
+          (is (= "search" (get-in by-alias ["loop/identity-at-prop" "how"]))))
+        (testing "the footer and the summary line count only proofs the loop added"
+          (is (= 1 (get-in json ["loop" "proofs"])))
+          (is (string/includes? text "1 loop badges") text))))))
+
 (deftest explore-usage-errors-exit-2
   (doseq [args [[] ["--offline"] ["b.edn" "out" "extra"] ["b.edn" "--roots"] ["b.edn" "--roots" "--offline"]
                 ["b.edn" "--root" "x"] ["b.edn" "--tree-cap" "abc"] ["b.edn" "--tree-cap" "0"]]]
@@ -255,3 +286,89 @@
       (is (= 2 code) (pr-str args))
       (is (string/includes? text "usage: lein explore") (pr-str args))
       (is (not (re-find #"FAIL|Exception" text)) (pr-str args)))))
+
+(deftest explore-refuses-modules-for-a-bundle-source
+  ;; B-20261102-16: a bundle installs the base modules it records, so --modules was silently ignored
+  ;; for a bundle source (`lein explore b.edn --modules no.such.ns` exited 0), although run says an
+  ;; unknown module is refused. A --modules list other than the bundle's own is now refused.
+  (let [dir (tmp-dir "bundle-modules") _ (.mkdirs (io/file dir))
+        out (str (io/file dir "page"))
+        base (direct-term-corpus/build-environment)
+        bundle-file (str (doto (io/file dir "bundle.edn")
+                           (spit (pr-str {:rainbow.bundle/schema-version 1
+                                          :base {:checkpoint "small.edn.gz" :modules []
+                                                 :environment-id (environment/environment-id base)}
+                                          :claims {} :declarations []}))))]
+    (with-redefs [checkpoint/load-checkpoint (constantly {:status :replayed :environment base})]
+      (doseq [modules ["no.such.ns" "rainbow.render"]]
+        (testing (str "--modules " modules " with a bundle is one FAIL line, exit 1, and nothing is written")
+          (let [[code text] (run-explore bundle-file out "--modules" modules)]
+            (is (= 1 code) text)
+            (is (actionable-failure? text (str "--modules " modules)) text)
+            (is (re-find #"bundle" text) text)
+            (is (not (.exists (io/file out))) "no page is written"))))
+      (testing "the same bundle without --modules is written, exit 0"
+        (let [[code text] (run-explore bundle-file out)]
+          (is (= 0 code) text)
+          (is (.exists (io/file out "index.html"))))))))
+
+(deftest the-page-names-its-source-without-the-local-directory
+  ;; B-20261105-10: the page printed the source path as typed, e.g. `Declarations of the proof bundle
+  ;; /Users/.../errors/good-bundle.edn`, on a page meant to be shared. It now shows the path relative
+  ;; to the Rainbow directory (the working directory) for a file inside it, else the file name alone,
+  ;; for the source and for a bundle's base checkpoint.
+  (let [dir (tmp-dir "source-path") _ (.mkdirs (io/file dir))
+        out (str (io/file dir "page"))
+        base (direct-term-corpus/build-environment)
+        page-text #(str (slurp (io/file out "data.json")) (slurp (io/file out "index.html")))
+        source #(get (parse-json (slurp (io/file out "data.json"))) "source")]
+    (with-redefs [checkpoint/load-checkpoint (constantly {:status :replayed :environment base})]
+      (testing "a bundle outside the Rainbow directory, typed as an absolute path, recording an absolute base checkpoint"
+        (let [bundle-file (str (doto (io/file dir "good-bundle.edn")
+                                 (spit (pr-str {:rainbow.bundle/schema-version 1
+                                                :base {:checkpoint (str (io/file dir "base.edn.gz")) :modules []
+                                                       :environment-id (environment/environment-id base)}
+                                                :claims {} :declarations []}))))
+              [code text] (run-explore bundle-file out)]
+          (is (.isAbsolute (io/file bundle-file)))
+          (is (= 0 code) text)
+          (is (= {"kind" "bundle" "path" "good-bundle.edn" "checkpoint" "base.edn.gz" "modules" []} (source)))
+          (is (not (string/includes? (page-text) dir)) "neither data.json nor index.html holds the local directory")))
+      (testing "a checkpoint inside the Rainbow directory, typed as an absolute path, is shown relative to it"
+        (let [root (System/getProperty "user.dir")
+              f (io/file root "target" (str "view-source-path-" (System/nanoTime) ".edn.gz"))]
+          (.mkdirs (.getParentFile f))
+          (spit f "")
+          (try (let [[code text] (run-explore (str f) out "--roots" (str (:name (first direct-term-corpus/proofs))))
+                     shown (str "target/" (.getName f))]
+                 (is (= 0 code) text)
+                 (is (= {"kind" "checkpoint" "path" shown "checkpoint" shown "modules" []} (source)))
+                 (is (not (string/includes? (page-text) root)) "the page does not hold the Rainbow directory's location"))
+               (finally (.delete f)))))
+      (testing "a relative path is shown as typed"
+        (let [rel (str "target/view-source-path-" (System/nanoTime) ".edn.gz")]
+          (spit (io/file rel) "")
+          (try (let [[code text] (run-explore rel out "--roots" (str (:name (first direct-term-corpus/proofs))))]
+                 (is (= 0 code) text)
+                 (is (= rel (get (source) "path"))))
+               (finally (.delete (io/file rel)))))))))
+
+(deftest write-page-writes-nothing-when-the-template-or-a-script-is-missing
+  ;; B-20261102-18: write-page! made the directory and wrote the JSON before reading the template
+  ;; (and, with --offline, the vendored scripts), so explore or lp-view run outside the Rainbow
+  ;; directory left a directory with data.json and no index.html, although both say nothing is written.
+  (let [data {:nodes []}]
+    (testing "a missing template"
+      (let [dir (tmp-dir "no-template")]
+        (is (thrown? Exception (view/write-page! dir "scripts/no-such-template.html" "data.json" data false)))
+        (is (not (.exists (io/file dir))) "no directory and no JSON are written")))
+    (testing "a missing vendored script with --offline"
+      (let [dir (tmp-dir "no-script")]
+        (with-redefs [view/vendored {"https://example.invalid/x.js" "scripts/no-such-script.js"}]
+          (is (thrown? Exception (view/write-page! dir "scripts/proof-explorer.html" "data.json" data true))))
+        (is (not (.exists (io/file dir))) "no directory and no JSON are written")))
+    (testing "with the template and scripts present both files are written"
+      (let [dir (tmp-dir "page-ok")]
+        (view/write-page! dir "scripts/proof-explorer.html" "data.json" data true)
+        (is (.exists (io/file dir "data.json")))
+        (is (.exists (io/file dir "index.html")))))))

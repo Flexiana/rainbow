@@ -1,4 +1,4 @@
-(defproject org.flexiana/rainbow "1.5.4"
+(defproject org.flexiana/rainbow "1.5.5"
   :description "Rainbow: data-oriented, kernel-checked mathematics for Clojure (Levels 1-3, open core)"
   :url "https://github.com/flexiana/rainbow"
   :license {:name "Apache-2.0" :url "https://www.apache.org/licenses/LICENSE-2.0"}
@@ -8,10 +8,10 @@
   :resource-paths ["resources"]
   :jvm-opts ["-Xss512m"]
   :aliases {
-            "verify" ["run" "-m" "rainbow.main" "verify"]
-            "reproduce" ["run" "-m" "rainbow.main" "reproduce"]
-            "share-bundle" ["run" "-m" "rainbow.main" "share-bundle"]
-            "show" ["run" "-m" "rainbow.main" "show"]
+            "verify" ^{:doc "Re-check the theorems of module namespaces, or proof bundles, with the kernel and print their axioms.\n  usage: lein verify [--checkpoint path] <namespace> ...\n  usage: lein verify --bundle [--reductions N] <bundle> ..."} ["run" "-m" "rainbow.main" "verify"]
+            "reproduce" ^{:doc "Rebuild milestone checkpoints from source and compare their content ids with the recorded ones.\n  usage: lein reproduce <milestone-namespace> ... | lein reproduce --all"} ["run" "-m" "rainbow.main" "reproduce"]
+            "share-bundle" ^{:doc "Rewrite a proof bundle: the shared EDN encoding, or with --binary the compact binary file, or with --plain a plain bundle.\n  usage: lein share-bundle [--binary|--plain] in out"} ["run" "-m" "rainbow.main" "share-bundle"]
+            "show" ^{:doc "Print a declaration's statement for humans (a view; the kernel term is what is checked).\n  usage: lein show some/theorem [module namespace ...]"} ["run" "-m" "rainbow.main" "show"]
             "finite-nat" ["run" "-m" "rainbow.milestones.finite-nat"]
             "bellman" ["run" "-m" "rainbow.milestones.finite-bellman"]
             "nat-distance" ["run" "-m" "rainbow.milestones.nat-distance"]
@@ -68,5 +68,5 @@
             "ahof-d46" ["run" "-m" "rainbow.milestones.ahof-d46-reinforce"]
             "or40" ["run" "-m" "rainbow.curriculum.operations-research"]
             "v1" ["run" "-m" "rainbow.history.release-gate"]
-            "explore" ["run" "-m" "rainbow.view"]
-            "lp-view" ["run" "-m" "rainbow.view.lp"]})
+            "explore" ^{:doc "Proof Explorer: write a static page of a checkpoint's or bundle's proofs, their dependencies and axioms.\n  usage: lein explore <checkpoint.edn.gz | bundle.edn> [out-dir] [--roots a,b] [--modules ns,..] [--lean f] [--loop f] [--loop-report f] [--tree-cap n] [--offline]"} ["run" "-m" "rainbow.view"]
+            "lp-view" ^{:doc "Check an LP optimality certificate and write the LP Certificate Viewer page.\n  usage: lein lp-view <instance.edn> <certificate.edn> [out-dir] [--checkpoint path] [--offline]"} ["run" "-m" "rainbow.view.lp"]})

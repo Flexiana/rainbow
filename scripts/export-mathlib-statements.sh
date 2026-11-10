@@ -37,6 +37,12 @@ fi
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 rainbow_dir="$(dirname -- "$script_dir")"
+# lake and lean run after cd "$mathlib_dir", so every path handed to them must be absolute
+mathlib_dir="$(CDPATH= cd -- "$mathlib_dir" && pwd)"
+output_path="$(CDPATH= cd -- "$(dirname -- "$output_path")" && pwd)/$(basename -- "$output_path")"
+if [ -n "${RAINBOW_LEAN_BIN:-}" ]; then
+  lake_command="$(CDPATH= cd -- "$RAINBOW_LEAN_BIN" && pwd)/lake"
+fi
 actual_commit="$(git -C "$mathlib_dir" rev-parse HEAD)"
 
 if [ "$actual_commit" != "$pinned_commit" ]; then

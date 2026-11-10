@@ -212,10 +212,14 @@
                :bound (let [index (snd node)]
                         (if (>= index (+ cutoff depth))
                           (let [shifted (+ index delta)]
-                            (when (neg? shifted)
+                            ;; A negative shift removes binders: an index that lands below cutoff+depth
+                            ;; referred to a removed binder and would be captured by an inner one (B-20261109-2:
+                            ;; eta contracted fun x => g (fun y => x) x to g (fun y => y)). Refuse it, not only
+                            ;; indices that go negative.
+                            (when (< shifted (+ cutoff depth))
                               (throw (ex-info "de Bruijn shift escaped its scope"
                                               {:error/category :term/invalid-shift
-                                               :index index :delta delta :cutoff cutoff})))
+                                               :index index :delta delta :cutoff cutoff :depth depth})))
                             [:bound shifted])
                           node))
                :const node

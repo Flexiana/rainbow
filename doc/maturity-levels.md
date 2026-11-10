@@ -18,7 +18,10 @@ else can run it.
 **L2 -- reproducible artifact.** A third party can re-run it from the repository
 and get the same result. Content-addressed reports and replayable checkpoints
 sit here: `lein verify` replays a checkpoint, and the kernel re-checks every
-declaration in it on load.
+declaration in it the first time the file is loaded in a process; a later load
+of the same unchanged file in that process reuses the result. A replay does not
+show that a checkpoint is the one a claim means: compare its environment and
+names ids with the ones the claim cites (see `doc/trusted-base.md`).
 
 **L3 -- proved theorem about a MODEL.** A kernel-checked, axiom-free theorem
 about a mathematical model -- natural numbers, rationals, finite sums, an

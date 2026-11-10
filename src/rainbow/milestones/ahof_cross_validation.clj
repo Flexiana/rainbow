@@ -220,7 +220,7 @@
           :model-fitting-and-evaluation
           :variance-and-confidence-estimates
           :proved-clojure-correspondence]}
-        packet (assoc base :evidence/id (canonical/content-id base))]
+        packet (ahof/with-evidence-id base)]
     packet))
 
 (defn ledger-entry [packet]
@@ -253,7 +253,7 @@
 (defn load-report [path]
   (try
     (let [value (edn/read-string (slurp path))
-          expected (canonical/content-id (dissoc value :evidence/id))]
+          expected (ahof/evidence-id value)]
       (if (= expected (:evidence/id value))
         {:status :replayed :report value :evidence/id expected}
         {:status :rejected :error/category :ahof-v4/evidence-id-mismatch}))

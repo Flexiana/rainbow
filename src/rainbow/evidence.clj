@@ -119,11 +119,11 @@
         :proof-corpus-lines (reduce + (map line-count corpus))
         :proof-corpus-cap :none
         :corpus-prefixes v1/corpus-prefixes
-        :note "Gate F caps the first number and leaves the second free."})
+        :note "Gate F reports both numbers; neither is capped."})
      :trusted-base
      {:paths trusted-paths
       :lines (reduce + (map (comp line-count source/file) trusted-paths))
-      :note "Gate A pins this exactly; see corpus/v1.clj."}
+      :note "Gate A pins this exactly; see rainbow.history.release-gate."}
      :maturity
      {:manifests (count ms)
       :levels (maturity-histogram ms)
@@ -133,7 +133,7 @@
                                  :verified (:what-is-actually-verified m)}) ms)}
      :open-gaps (open-gaps ms)
      :reproduce
-     {:full-suite ["scripts/run-suite-chunked.sh" "40" "target/evidence-suite.tsv"]
+     {:full-suite ["scripts/run-suite-chunked.sh" "5" "target/evidence-suite.tsv"]
       :per-algorithm (vec (keep :verification-command ms))
       :note "Suite counts are deliberately NOT cached here. Run the command."}
      :not-claimed

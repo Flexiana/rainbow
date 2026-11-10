@@ -278,7 +278,13 @@
 
 (defn nearest-key
   "The key of `known` whose name is closest to the name of `k` (edit distance, ties
-  broken alphabetically), or nil when `known` is empty."
+  broken alphabetically), or nil when `known` is empty.
+
+  k and the members of known are keywords, symbols or anything str turns into a name.
+
+  Example:
+    (lp/nearest-key :sence lp/instance-keys)
+    ;; => :sense"
   [k known]
   (let [s (key-name k)]
     (first (sort-by (fn [c] [(edit-distance s (key-name c)) (key-name c)]) known))))
@@ -287,7 +293,14 @@
   "True when `k` is not in `known` but is within a few edits of a known key: at most
   two fifths of the longer name, and at least one. Used where a map may carry
   metadata that is deliberately left out (the LP report verifiers), so that only a
-  key that looks like a misspelling is refused there."
+  key that looks like a misspelling is refused there.
+
+  k is a key and known a set of keys. Returns true or false (false for a key in known, and when
+  known is empty).
+
+  Example:
+    (lp/misspelt-key? :sence #{:sense :matrix})
+    ;; => true"
   [k known]
   (boolean (when-let [c (and (not (contains? known k)) (nearest-key k known))]
              (<= (edit-distance (key-name k) (key-name c))
@@ -296,7 +309,12 @@
 (defn unknown-key
   "nil when every key of the map `m` is in `known`; otherwise {:key k :nearest c :message s}
   for the first unknown key k (in printed order), c the nearest known key. `what`
-  names the map in the message (\"instance key\", \"key\")."
+  names the map in the message (\"instance key\", \"key\"); the optional `where` is added to it as
+  \" in <where>\" (such as \"equality 0\").
+
+  Example:
+    (lp/unknown-key {:sence :minimize :matrix [[1]]} lp/instance-keys \"instance key\")
+    ;; => {:key :sence :nearest :sense :message \"unknown instance key :sence; did you mean :sense?\"}"
   ([m known what] (unknown-key m known what nil))
   ([m known what where]
    (when-let [k (first (sort-by pr-str (remove #(contains? known %) (keys m))))]
@@ -307,7 +325,12 @@
 
 (defn misspelt-key
   "Like unknown-key, but only for a key that looks like a misspelling of a known one
-  (misspelt-key?): for maps that may carry metadata nothing reads."
+  (misspelt-key?): for maps that may carry metadata nothing reads. Returns nil or the same
+  {:key :nearest :message} map; a key far from every known key is let through.
+
+  Example:
+    (lp/misspelt-key {:sence :minimize :generated-by \"solver\"} #{:sense :matrix} \"instance key\")
+    ;; => {:key :sence :nearest :sense :message \"unknown instance key :sence; did you mean :sense?\"}"
   ([m known what] (misspelt-key m known what nil))
   ([m known what where]
    (unknown-key (select-keys m (filter #(or (contains? known %) (misspelt-key? % known)) (keys m)))
@@ -376,99 +399,84 @@
 
 ;; ---- predicting cost before paying it ---------------------------------------
 ;;
-;; `signed/decide-at-most a b` reduces to a nat comparison of the cross products
-;; num_L * den_R and num_R * den_L, and naturals are unary, so what a comparison
-;; COSTS is governed by the magnitude of those products. Mirroring the kernel's
-;; nnrat arithmetic here -- crucially WITHOUT reducing to lowest terms, which the
-;; kernel never does -- predicts that magnitude from instance data alone, with no
-;; kernel and no JVM work.
+;; What the :reductions budget bounds is the fuel ONE kernel counter spends: a
+;; conversion's lazy steps, one whnf, or the arguments of one native nat
+;; operation. Naturals are [:nat n] literals and nat/add, nat/multiply and
+;; nat/decide-at-most compute on them natively, one step each AT ANY MAGNITUDE,
+;; and every nested native operation evaluates its arguments on a fresh
+;; allowance. So no counter ever sees the size of a number. What a counter does
+;; see grows with the instance's SHAPE: the vectors are nested Nat.rec lookups, and
+;; reaching a later row or column is a longer chain of steps.
 ;;
-;; Denominators need no special case. Summing n terms multiplies their
-;; denominators, so fractional data grows as d^n on its own. That is not a corner
-;; case: two fractional prices in a nine-row instance raise the compared
-;; magnitude 363-fold, which is what actually puts an instance out of reach.
-;; Measured cost tracks `terms * magnitude` to within about 8% across a
-;; thirty-fold range, and over-predicts real instances by roughly 1.6x.
+;; (Until B-20261102-5 this model charged each comparison by the magnitude of its
+;; cross products, as unary naturals would cost. With native literals that
+;; refused a 1x1 certificate with a -2^63 margin that the kernel checks in about
+;; 30 ms, no counter spending more than 77 steps of fuel.)
+;;
+;; Measured 2026-11-03 by recording the lowest fuel any kernel counter reached
+;; while certify and bound checked 36 instances, 1x1 to 12x12, entries up to
+;; 2^200, dense and 70% zero (and certify {:proof :reflection} the 30 up to 6x6 and
+;; 4x8): the most fuel any counter spent was 77 at 1x1 to 4x4, 92 at 1x8 and 8x1,
+;; 113 at 8x8 and 149 at 12x12 (composed proof and bound), and 85 to 174 by
+;; reflection. Magnitude and zeros changed nothing, to the step, and every instance
+;; certified again at 1.25x its measured figure. Nothing larger than 12x12 was
+;; measured; the per-index term extrapolates from there. Script and log:
+;; artifacts/fix-lp-preflight-estimate/measure.clj, measure.log.
 
 (def ^:private refusal-margin
   "How far past the budget an estimate must be before it is treated as decisive.
-  Chosen from measurement, not taste: see the verdict comment in `preflight`."
+  Kept from the magnitude model: the shape model below over-predicts by 1.2x to
+  2.6x, so fifty-fold still refuses only what the kernel would refuse."
   50)
 
-(def ^:private cost-per-unit-magnitude
-  "Calibrated on a family with known exact duals, then checked against the
-  worked instances in the test suite. Deliberately an OVER-estimate."
-  2400)
+(def ^:private base-cost
+  "Fuel for the simplest comparison, rounded up from the measured 77 (85 by reflection)."
+  100)
 
-(defn- q-add [[n1 d1] [n2 d2]] [(+' (*' n1 d2) (*' n2 d1)) (*' d1 d2)])
-(defn- q-mul [[n1 d1] [n2 d2]] [(*' n1 n2) (*' d1 d2)])
-(defn- g-add [[p1 n1] [p2 n2]] [(q-add p1 p2) (q-add n1 n2)])
-(defn- g-mul [[p1 n1] [p2 n2]]
-  [(q-add (q-mul p1 p2) (q-mul n1 n2)) (q-add (q-mul p1 n2) (q-mul n1 p2))])
-
-(defn- g-of [value]
-  (let [[n d] (rational-parts value)]
-    (if (neg? n) [[0 d] [(-' n) d]] [[n d] [0 d]])))
-
-(def ^:private g-zero [[0 1] [0 1]])
-(defn- g-sum [xs] (reduce g-add g-zero xs))
-
-(defn- cross-magnitude
-  "The larger of the two nat products `signed/decide-at-most` multiplies."
-  [[pa na] [pb nb]]
-  (let [[ln ld] (q-add pa nb)
-        [rn rd] (q-add pb na)]
-    (max (*' ln rd) (*' rn ld))))
+(def ^:private cost-per-index
+  "Extra fuel per row and per column, rounded up from the steepest measured slope
+  (reflection, 1x8: 174). Deliberately an OVER-estimate."
+  12)
 
 (defn preflight
-  "Estimate the most expensive single normalization the certificate will need.
+  "Estimate the most fuel one kernel counter will spend checking the certificate.
 
-  The kernel spends its budget PER NORMALIZATION, so this -- not the total --
-  is what the ceiling bites on. Returns the estimate, the budget it was compared
-  against, and whether the instance is predicted to fit. Costs no kernel work,
-  so it is safe to call before deciding whether to try."
+  The kernel's budget applies to each counter separately, so this -- not the total
+  work -- is what the ceiling bites on. Returns the estimate, the budget it was
+  compared against, and whether the instance is predicted to fit. Costs no kernel
+  work, so it is safe to call before deciding whether to try. The estimate depends
+  on the number of rows (equalities count twice) and columns only: the kernel
+  computes on numbers of any size in one step.
+
+  instance is an LP instance (with or without its certificate); budget defaults to
+  kernel/*reduction-budget*. Returns {:rows :columns :estimated-reductions :budget :verdict},
+  :verdict being :fits (under the budget), :marginal (under fifty times it) or :over-budget.
+  Throws an ex-info with :error/category :lp-certificate/unknown-key for a misspelt key.
+
+  Example:
+    (lp/preflight {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]} 1000000)
+    ;; => {:rows 2 :columns 2 :estimated-reductions 148 :budget 1000000 :verdict :fits}"
   ([instance] (preflight instance kernel/*reduction-budget*))
   ([instance budget]
-   (let [{:keys [matrix capacities margins plan prices]} (standard-form instance)
-         M (mapv #(mapv g-of %) matrix)
-         b (mapv g-of capacities) c (mapv g-of margins)
-         x (mapv g-of plan) y (mapv g-of prices)
+   (let [{:keys [capacities margins]} (standard-form instance)
          rows (count capacities) cols (count margins)
-         magnitudes
-         (concat
-          (for [i (range rows)]
-            (cross-magnitude (g-sum (for [j (range cols)]
-                                      (g-mul (get-in M [i j]) (nth x j))))
-                             (nth b i)))
-          (for [j (range cols)]
-            (cross-magnitude (nth c j)
-                             (g-sum (for [i (range rows)]
-                                      (g-mul (get-in M [i j]) (nth y i))))))
-          [(cross-magnitude (g-sum (for [j (range cols)] (g-mul (nth c j) (nth x j))))
-                            (g-sum (for [i (range rows)] (g-mul (nth b i) (nth y i)))))])
-         worst (apply max magnitudes)
-         terms (max rows cols)
-         estimate (*' cost-per-unit-magnitude terms worst)]
-     {:worst-magnitude worst
-      :terms terms
+         estimate (+ base-cost (* cost-per-index (+ rows cols)))]
+     {:rows rows
+      :columns cols
       :estimated-reductions estimate
       :budget budget
-      ;; The model is calibrated, not exact, and it OVER-predicts: the portfolio
-      ;; instance in the test suite checks comfortably at the default budget yet
-      ;; estimates 4.6x over it. Refusing an instance that would really check is
-      ;; far worse than letting a doomed one grind, so :over-budget is reserved
-      ;; for a miss of fifty-fold or more. That still separates cleanly --
-      ;; instances that genuinely check estimate at most ~5x over, while the
-      ;; fractional ones estimate 235x, 5662x and 10^10x over -- with two orders
-      ;; of magnitude of headroom on each side.
+      ;; Refusing an instance that would really check is far worse than letting
+      ;; a doomed one grind, so :over-budget is reserved for a miss of fifty-fold
+      ;; or more; anything closer goes to the kernel, which is the authority.
       :verdict (cond (< estimate budget) :fits
                      (< estimate (*' refusal-margin budget)) :marginal
                      :else :over-budget)})))
 
 ;; ---- removing denominators before they multiply -----------------------------
 ;;
-;; Fractional data, not size, is what puts instances out of reach (see the cost
-;; model above: unreduced denominators grow as d^n).
+;; Unreduced denominators grow as d^n over n terms. That put fractional instances
+;; out of reach while naturals were unary; with native literals it costs no fuel
+;; (see the cost model above), but scaling is still how a caller gets integral data.
 ;;
 ;; Scaling the instance to integers removes that entirely, and it is EXACT
 ;; rather than approximate. With D the lcm of every denominator present, scale
@@ -490,7 +498,14 @@
 
   Returns a Long when the scale fits, preserving existing small-scale serialized
   identities, and a BigInt otherwise. Large exact denominators must not overflow
-  preflight or integerization."
+  preflight or integerization.
+
+  Reads every number of the instance and its certificate: :matrix :capacities :margins :plan
+  :prices, each equality's :row and :value, and :equality-prices.
+
+  Example:
+    (lp/integer-scale {:matrix [[1/2 1/3]]})
+    ;; => 6"
   [{:keys [matrix capacities margins plan prices equalities equality-prices]}]
   (let [scale
         (reduce (fn [acc value]
@@ -508,7 +523,15 @@
   "Rescale to integer data, returning the instance and the scale used.
 
   A no-op on integral data -- scale 1 leaves every coefficient identical, so an
-  already-integral instance produces the same proof term and the same audit id."
+  already-integral instance produces the same proof term and the same audit id.
+
+  Returns [scaled-instance scale]. With D = (integer-scale instance), the matrix, plan, prices,
+  equality rows and equality prices are multiplied by D, and the capacities, margins and
+  equality values by D^2.
+
+  Example:
+    (lp/integerize {:matrix [[1/2]] :capacities [1] :margins [1] :plan [2] :prices [1]})
+    ;; => [{:matrix [[1N]] :capacities [4] :margins [4] :plan [4] :prices [2]} 2]"
   [instance]
   (let [d (integer-scale instance)
         dd (*' d d)
@@ -552,7 +575,17 @@
   With {:proof :reflection} the statement is the same and the proof is one
   application of `lp/certificate-check-sound` to the data and `refl true`: the
   kernel runs the certificate checker instead of reading one proof per row and
-  column. The default proof composes those per-row proofs, as it always has."
+  column. The default proof composes those per-row proofs, as it always has.
+
+  alias is the declaration name; instance is in standard form (maximize, <= rows, no
+  :equalities: certify passes it through standard-form first) with its :plan and :prices.
+  Returns {:name alias :universes [] :type :value}, surface terms for the kernel to elaborate and
+  check; nothing is checked here. Throws an ex-info with :error/category
+  :lp-certificate/empty-instance when a vector is empty.
+
+  Example:
+    (lp/certificate-spec 'review/literal-lp {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]})
+    ;; => {:name review/literal-lp :universes [] :type [...] :value [...]}"
   ([alias instance] (certificate-spec alias instance nil))
   ([alias instance {:keys [proof]}]
   (let [{:keys [M b c x y rows cols row-count column-count
@@ -585,7 +618,15 @@
            'candidate 'candidate-feasible 'candidate-nonnegative)))})))
 
 (defn value-spec
-  "The proof data asserting the certified objective equals a stated number."
+  "The proof data asserting the certified objective equals a stated number.
+
+  alias and instance as for certificate-spec; the stated number is margins . plan, computed
+  exactly. Returns {:name alias :universes [] :type :value}: the type is signed/equivalent of the
+  objective and that number, the value a reflexivity proof the kernel checks by computing.
+
+  Example:
+    (lp/value-spec 'optimization/lp-instance-optimal-value {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]})
+    ;; => {:name optimization/lp-instance-optimal-value :universes [] :type [...] :value [...]}"
   [alias instance]
   (let [{:keys [x objective]} (instance-terms instance)
         value (objective-value instance)
@@ -598,38 +639,27 @@
   "A refusal built from the cost model, or nil to go ahead and check.
 
   Only a WIDE miss short-circuits. The model is calibrated rather than exact --
-  it OVER-predicts, by up to about 5x on instances that really check -- so
+  it OVER-predicts, by 1.2x to 2.6x on the instances it was measured on -- so
   anything within fifty-fold of the budget is handed to the kernel, which is the
-  authority. What this catches is
-  the case that is not close: a fractional instance predicted in the billions,
-  where the kernel would otherwise spend a minute or more per comparison
-  exhausting the budget before refusing anyway.
+  authority. What this catches is a budget far below what even the simplest
+  comparison needs, where the kernel would only refuse after doing the work.
 
-  The refusal names the scale factor `integerize` would use, because for
-  fractional data that is usually the fix rather than a bigger budget. Only integral
-  data is ever refused (see below), so that scale is always 1."
+  The refusal names the scale factor `integerize` would use. Only integral data
+  is ever refused (see below), so that scale is always 1."
   [instance reductions preflight?]
   (when preflight?
     (let [estimate (preflight instance reductions)
           scale (integer-scale instance)]
-      ;; ONLY INTEGRAL DATA MAY BE REFUSED.
-      ;;
-      ;; The model computes the UNREDUCED cross product, so a denominator d over
-      ;; n terms contributes d^n to its estimate -- but the kernel's real cost
-      ;; does not grow that way. Measured: a three-variable instance with
-      ;; denominator 2 estimates 3.3 BILLION and the kernel checks it in 151s,
-      ;; an over-prediction of some three thousand fold. On integral data the
-      ;; same model is out by only 4x to 9x.
-      ;;
-      ;; A false refusal is worse than a slow one: it withholds a certificate the
-      ;; kernel would have issued. So on fractional data the estimate is reported
-      ;; and never acted on, and the kernel decides.
+      ;; ONLY INTEGRAL DATA MAY BE REFUSED. This rule dates from the magnitude
+      ;; model, which over-stated fractional data some three thousand fold. The
+      ;; shape model treats both alike, but it was measured on integral data, so
+      ;; fractional instances still go to the kernel, which decides.
       (when (and (= 1 scale) (= :over-budget (:verdict estimate)))
         {:status :rejected
          :error/category :lp-certificate/predicted-over-budget
          :message (str "Predicted cost " (:estimated-reductions estimate)
                        " far exceeds the reduction budget " reductions
-                       ". Raise :reductions, or reduce coefficient magnitudes.")
+                       ". Raise :reductions.")
          :preflight estimate
          :integer-scale scale}))))
 
@@ -639,7 +669,15 @@
   This is the assurance level a partial solve can still reach: it needs the plan
   to be feasible and the prices to be dual feasible, but NOT the gap to be
   closed. A buyer who cannot solve to optimality still learns a number no plan
-  can beat."
+  can beat.
+
+  alias and instance as for certificate-spec. Returns {:name alias :universes [] :type :value}:
+  the type says the plan's objective is at most capacities . prices, the value applies
+  optimization/signed-lp-weak-duality-on. Nothing is checked here.
+
+  Example:
+    (lp/bound-spec 'optimization/lp-instance-bound {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [2 0] :prices [0 2]})
+    ;; => {:name optimization/lp-instance-bound :universes [] :type [...] :value [...]}"
   [alias instance]
   (let [{:keys [M b c x y rows cols row-count column-count
                 row-activity dual-price zero-on objective dual-objective]}
@@ -662,7 +700,15 @@
   particular a feasible plan, so a bound proved over all feasible plans prunes
   the whole branch-and-bound subtree below it. Nothing here mentions
   integrality: the relaxation bound holds because the integral plans are a
-  SUBSET of the plans the theorem already quantifies over."
+  SUBSET of the plans the theorem already quantifies over.
+
+  alias and instance as for certificate-spec (the :plan is not in the statement). Returns {:name alias
+  :universes [] :type :value}: the type is a statement over every feasible, nonnegative candidate
+  plan. Nothing is checked here.
+
+  Example:
+    (lp/universal-bound-spec 'optimization/lp-instance-bound-universal {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [2 0] :prices [0 2]})
+    ;; => {:name optimization/lp-instance-bound-universal :universes [] :type [...] :value [...]}"
   [alias instance]
   (let [{:keys [M b c y rows cols row-count column-count
                 dual-price zero-on objective dual-objective]
@@ -826,7 +872,16 @@
   axiom closure, and the environment the check ran against, so a reader can
   re-derive the identity and confirm the axiom closures are empty rather than
   take either on trust. It contains no proof terms and no live objects, so it
-  can be written to disk and read back."
+  can be written to disk and read back.
+
+  result is what certify or bound returned; environment-id names the environment it was checked
+  against. Returns result without :environment, with :audit/environment-id and
+  :audit/schema-version added.
+
+  Example:
+    (lp/audit-bundle (lp/certify env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]})
+                     \"sha256:environment-under-test\")
+    ;; => {:status :certified :audit/environment-id \"sha256:environment-under-test\" :audit/schema-version 1 ...}"
   [result environment-id]
   (-> result
       (dissoc :environment)
@@ -901,7 +956,15 @@
   other key (B-20261104-1: a misspelt :sense or :equalities was ignored). The
   refusal names the field (:field), with :expected and :actual for a length, the
   offending :entry for a value, or the unknown :key and the :nearest known one.
-  Costs no kernel work."
+  Costs no kernel work.
+
+  The refusal is {:status :rejected :error/category <c> :field :message ...}, c one of
+  :lp-certificate/shape-mismatch, :lp-certificate/not-rational, :lp-certificate/unknown-sense,
+  :lp-certificate/empty-instance or :lp-certificate/unknown-key.
+
+  Example:
+    (lp/shape-problem {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0 7] :prices [0 2]})
+    ;; => {:status :rejected :error/category :lp-certificate/shape-mismatch :field :plan :expected 2 :actual 3 ...}"
   [instance]
   (if-not (map? instance)
     (refusal :lp-certificate/shape-mismatch :instance
@@ -985,7 +1048,22 @@
   Unlike `certify` this does NOT require the gap to be closed, so it applies to a
   plan from a truncated or heuristic solve. The reported `:gap` is the distance
   from the achieved value to the proved bound -- the quality guarantee a buyer
-  can act on."
+  can act on.
+
+  checked-environment must hold the LP duality and signed-order modules; instance is as for
+  certify. Options: :alias (default optimization/lp-instance-bound; <alias>-universal is checked
+  too), :reductions (default kernel/*reduction-budget*), :preflight? (default true) and
+  :integerize? (default false: check the instance scaled to integers, report in its own units).
+  Returns {:status :bounded ...} or {:status :rejected ...} with :instance :sense :rows :columns
+  :reductions :integer-scale :instance/checked :declarations :audit/id :achieved :bound
+  :direction (:upper, or :lower for :minimize) :gap; a refusal before the kernel is the
+  shape-problem map, an :lp-certificate/predicted-over-budget map, or, when construction throws,
+  {:status :rejected :error/category :message :kernel/category :data}.
+
+  Example:
+    (lp/bound env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [2 0] :prices [0 2]}
+              {:alias 'optimization/truncated-bound})
+    ;; => {:status :bounded :achieved 4 :bound 6 :gap 2 :direction :upper ...}"
   ([checked-environment instance] (bound checked-environment instance nil))
   ([checked-environment instance
     {:keys [alias reductions preflight? integerize?]
@@ -1046,7 +1124,21 @@
   `maximize margins . plan subject to matrix * plan <= capacities, plan >= 0`.
   Data of the wrong shape -- a plan or price vector of the wrong length, a ragged
   matrix, an entry that is not an exact rational -- is refused before any other
-  work (see `shape-problem`)."
+  work (see `shape-problem`).
+
+  checked-environment must hold the LP duality and signed-order modules. Options: :alias
+  (default optimization/lp-instance-optimal; <alias>-value is checked too), :reductions (default
+  kernel/*reduction-budget*), :preflight? (default true), :proof (:reflection, or the default
+  composed proof) and :table (:linear, the default, or :binary lookups). Returns {:status
+  :certified ...} or {:status :rejected ...} with :instance :sense :objective :rows :columns
+  :reductions :declarations (name -> {:id :status :axioms}) :audit/id :proof :bundle/modules
+  :environment; a refusal before the kernel is the shape-problem map, an
+  :lp-certificate/predicted-over-budget map, or, when construction throws, {:status :rejected
+  :error/category :message :kernel/category :data}.
+
+  Example:
+    (lp/certify env {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]})
+    ;; => {:status :certified :objective 6 :sense :maximize :rows 2 :columns 2 ...}"
   ([checked-environment instance] (certify checked-environment instance nil))
   ([checked-environment instance
     {:keys [alias reductions preflight? proof table]

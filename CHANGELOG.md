@@ -3,7 +3,193 @@
 All notable changes to Rainbow's open core. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## [1.5.4] - 2026-11-03
+## [1.5.5] - 2026-11-10
+
+A kernel fix: eta contraction could capture a variable, so the kernel treated two different functions
+as equal and accepted an axiom-free proof of `forall R : Prop, R`. Every earlier release is affected;
+please upgrade. A second kernel fix makes an axiom pass on the axioms its own type uses. Also fixes to
+`lein verify`, `lein show`, `lein share-bundle` and `lein reproduce` messages and exit codes, and to
+`lein show` on LP statements. The trusted base grows from 1,706 to 1,712 lines.
+
+### Security
+- **Eta contraction captured variables (B-20261109-2).** The kernel contracts `fun x => F x` to `F`
+  by shifting `F`'s de Bruijn indices down by one, which is valid only when `x` does not occur in
+  `F`. `term/shift` refused a negative shift only when an index went below 0, which catches `x`
+  directly under the removed binder but not under a further binder inside `F`; there `x` was
+  silently rebound to that binder. So `fun g x => g (fun y => x) x` normalised to
+  `fun g => g (fun y => y)`, `definitionally-equal?` said these two different functions were equal,
+  and from that the kernel accepted, with no axioms, a theorem of type `forall R : Prop, R`. The
+  rule had been there since the first kernel. A negative shift now refuses any variable bound by a
+  removed binder, so such a term is not eta-contracted; genuine eta (`fun x => g x` to `g`) is
+  unchanged. The new test `rainbow.kernel-eta-capture-test` checks the refusal, that the two
+  functions are no longer equal and that the proof of `forall R : Prop, R` is refused, and it runs
+  in CI.
+- No proof relied on the unsound rule: every checkpoint of the internal repository (272
+  checkpoints, 545,089 entries, 441,722 theorems) replays through the fixed kernel with 0 failures
+  and the same axiom sets, and `lein reproduce --all` here rebuilds every checkpoint to its recorded
+  content id (see Verified). Re-check your own proofs with this kernel: `lein verify` on a
+  checkpoint or bundle replays it.
+- **An axiom did not pass on the axioms its type uses (B-20261109-3).** A declaration that uses an
+  axiom recorded the axiom's id but not the axioms the axiom's own type mentions, so
+  `kernel/axioms` could list fewer axioms than a theorem depends on. No shipped axiom has a type
+  that uses another axiom, so no reported axiom set changes; both kinds of declaration now carry the
+  full set.
+
+### Fixed
+- `lein show` reported a default checkpoint that does not replay as an unknown name ("Check the
+  name"), and installed the named modules on its nil environment. It now prints the replay
+  failure, as `lein verify` does, installs nothing and exits 1 (B-20261102-11).
+- `proof-bundle` recorded a claim that names no declaration as `{:id nil :axioms nil}`, and
+  `lein verify --bundle` then printed that claim as `axiom-free`. `proof-bundle` now refuses such a
+  claim, naming it, and `lein verify --bundle` refuses a bundle that records one (B-20261102-10).
+- `lein verify --bundle` printed a raw NullPointerException message for a `:base :modules` entry
+  that is not a proof module; it now names the module and says what to check (B-20261102-15).
+- `lein verify --bundle` read only the first EDN form of a bundle file and ignored anything after
+  it. A second form is now refused, as the binary format already refused one; trailing whitespace
+  and comments are still accepted (B-20261102-21).
+- `lein share-bundle` refusals did not say what was wrong: a missing input printed only its path,
+  and an empty file or a map that is not a bundle said that only schema 1 and 2 bundles can be
+  shared. Every refusal now says what failed (reading, the bundle's shape, converting, writing) and
+  what to do next (B-20261103-3).
+- `lein verify --bundle` on an empty file, random bytes or a checkpoint said the schema version was
+  nil. It now says what the file is (empty, no EDN value, a gzip-compressed checkpoint, binary
+  data, a vector, a map with no or an unknown schema version), gives the same reason
+  `lein share-bundle` gives for the same file, and points a checkpoint at
+  `lein verify --checkpoint` (B-20261103-4).
+- `lein verify --checkpoint` on a file that is not a checkpoint, such as a proof bundle, gave only
+  `:day54/unsupported-schema` and pointed at a category "above" that was not printed. It now says
+  what the file is and what to run instead, with the category in parentheses (B-20261103-5).
+- `lein verify` and `lein verify --bundle` printed a theorem's axioms as bare content ids. They now
+  print each axiom by its alias, followed by its id (`axioms: logic/excluded-middle (sha256:...)`);
+  the results of `verify-namespace` and `check-bundle` gain `:axiom-names`, and `:axioms` is
+  unchanged (B-20261103-6).
+- `lein reproduce` exited 0 having rebuilt nothing when every milestone it was given needs a
+  missing input file (the Mathlib catalog), although exit code 0 means everything was checked. It
+  now exits 1 with a FAIL line, and `--all` that finds no milestone says where it looked. A run
+  that rebuilt checkpoints and found them all equal still exits 0 when other milestones need an
+  input, as `lein reproduce --all` does in this repository (B-20261102-17).
+- `lein verify` and `lein show` on a module whose theorem the kernel refuses named neither the
+  theorem nor the reason (`Milestone declaration rejected`), and `lein show` called it a classpath
+  problem. The FAIL line now names the theorem and gives the kernel's or the elaborator's reason,
+  with the expected and actual types by alias (B-20261105-2).
+- `lein verify` and `lein reproduce` given a source file path, or a namespace spelt with
+  underscores, printed JVM loader text. They now name the namespace to use instead, and a module
+  whose `theorem-ids` names no theorem says so instead of printing `(0 theorems: ...)` with no
+  reason (B-20261105-7).
+- `lein verify --bundle` on a file without read permission printed only its path, with advice for a
+  file cut short; it now says permission denied and to check the file's permissions
+  (B-20261105-1).
+- `lein share-bundle --binary --plain in out` said it expected an input and an output file; it now
+  says that `--binary` and `--plain` exclude each other (exit 2, with the usage line)
+  (B-20261104-2).
+- `lein verify --help`, `lein verify -h` and `lein help verify`, and the same for `reproduce`,
+  `share-bundle`, `show`, `explore` and `lp-view`, printed only the alias expansion: Leiningen
+  takes the flag before Rainbow sees it. Each of the six aliases now carries a doc, what the
+  command does and its usage line, which `lein help` prints (B-20261104-3).
+- `rainbow.render` (`lein show`, the Proof Explorer) threw `No matching clause: :nat` on any
+  statement holding a kernel literal `[:nat n]`, which every LP certificate statement does; it now
+  prints the decimal n (B-20261102-9).
+- A statement with no hypotheses printed a stray arrow before its conclusion and a binder-names
+  note; it now prints only the conclusion. This fix and the previous one were made in the internal
+  repository in the 1.5.4 cycle but did not reach this repository's copy of `rainbow.render`
+  (B-20261105-11, B-20261107-3).
+- The LP certificate checker's cost estimate refused certificates the kernel checks in
+  milliseconds, for example a 1x1 instance with a margin of -2^63: it assumed the cost of a
+  comparison grows with the size of the numbers, which native natural-number arithmetic does not
+  pay. The estimate now depends only on the instance's shape (rows, columns, equalities), so number
+  size and zero entries no longer count against the budget (B-20261102-5).
+- When that estimate refused a certificate, `lein lp-view` printed `certify: rejected` with no
+  reason and the page said the certificate does not prove the plan optimal. Both now say the
+  certificate was not checked because the estimate exceeded the budget, and name the library
+  route that checks it without the estimate (`{:preflight? false}`) (B-20261103-2).
+- `lein explore --loop` badged a hand-written theorem as a proving-loop proof when a loop record
+  had the same alias; only the records the kernel actually adds are badged and counted now
+  (B-20261102-6).
+- `lein explore` ignored `--modules` for a bundle source; a module list that differs from the
+  bundle's own base modules is now refused with one FAIL line and nothing written (B-20261102-16).
+- `lein explore` and `lein lp-view` created the output directory and data before reading the page
+  template and scripts, so a missing template left partial output; they now read everything first
+  and write nothing on failure (B-20261102-18).
+- A tactic failure was data only (a category, the tactic and a term with de Bruijn indices); it now
+  carries `:failure/message`, which names the goal by alias. `tactic/run` given something that is
+  not a tactic returned nil; it now refuses it with `:tactic/not-a-tactic` (B-20261105-6).
+- A milestone report's `:evidence/id` hashed its wall-clock timings, so running the same milestone
+  twice on the same commit printed two different ids. The id now leaves the timings out (the report
+  names them under `:evidence/id-excludes`), and every AHoF milestone report and the algorithm
+  ledger are re-recorded with it (B-20261104-4).
+- `lein v1` printed both required demonstrations as passed even when the gate failed; they are now
+  derived from the replayed evidence, and a failed one fails the gate. Gate F lists only what it
+  checks, and a missing report or evidence key fails the gate with its path instead of a stack trace
+  (B-20261102-8).
+- `scripts/run-suite-chunked.sh` waited up to 600 s before each chunk, printing nothing, because it
+  counted only free memory pages, which macOS keeps low; it now counts reclaimable pages too and
+  says when it is waiting (B-20261103-7). A resumed run (`RAINBOW_START_CHUNK`) emptied the earlier
+  chunks' results and could print SUITE PASSED over the remaining chunks only; it now keeps and
+  judges them (B-20261102-7).
+- `scripts/export-mathlib-catalog.sh` and `scripts/export-mathlib-statements.sh` broke on relative
+  paths, which they handed to Lean after changing directory; they now resolve them first
+  (B-20261102-19).
+
+### Documentation
+- The 1.5.4 entry was dated 2026-11-03, the day the release was built; it was published on 2026-11-07, and its heading now says so.
+- **Correction to the 1.5.3 entry (B-20261103-8).** The 1.5.3 entry said that a checkpoint whose
+  declarations were altered does not replay. That is false. Replay refuses a declaration the kernel
+  rejects and a checkpoint or environment id that differs from the one recorded in the file, but
+  anyone can recompute those ids: a checkpoint with a declaration removed and its ids rewritten
+  replays, to a different environment id, and one edited to change what a name refers to replays
+  to the same environment id with a different names id (1.4.4, A1). Such an edit shows only as an
+  environment id or names id that differs from the one a claim cites.
+- `doc/trusted-base.md` now says this, and that within one process `load-checkpoint` reuses a
+  successful replay for the same path and last-modified time; `doc/maturity-levels.md` no longer
+  says the kernel re-checks every declaration on every load (B-20261103-8).
+- The docstrings of `rainbow.checkpoint` and the checkpoint store said loading always re-enters
+  the kernel and that an altered entry is rejected like any other tampering. They now say what
+  replay detects, that the recorded ids are not tamper evidence, and that a successful load is
+  cached within a process (B-20261102-4).
+- New guides: `doc/lp-view.md` (the instance and certificate formats, with a sample instance and a
+  right and a wrong certificate in `doc/examples/`), `doc/explore.md` (which checkpoint to explore,
+  what the page shows, every option) and `doc/first-proof.md` (proving three theorems with
+  `rainbow.repl` and the tactics, then writing a bundle `lein verify --bundle` re-checks)
+  (B-20261105-4).
+- The README lists `lein share-bundle` and `lein show` and links the guides; `doc/bundles.md` gives
+  `share-bundle`'s argument order and file names, and what the recipient of a bundle needs and sees
+  on a base mismatch (B-20261105-12).
+- Every public function of the namespaces a user calls, outside the trusted base, has a docstring
+  with an example (B-20261105-5).
+
+### CI and release tooling
+- CI said it ran the kernel tests but ran only two kernel namespaces, so none of the shipped kernel
+  soundness regressions ran in CI, among them the 1.5.2 Security fix's. It now runs the kernel,
+  soundness and claim-integrity regression tests in three steps, and a new test,
+  `rainbow.ci-kernel-tests-test`, fails when a `kernel_*` regression test is missing from CI
+  (B-20261102-23).
+- Three dead development scripts in the release tooling, which once wrote the frozen alias and
+  preset files and named a local path, are deleted; they were never part of this repository
+  (B-20261102-20).
+- The README's counted numbers (the theorem floor and the algorithm counts) are filled from the
+  tree again instead of being typed, and a missing placeholder fails the build; the published
+  README is unchanged (B-20261102-22).
+
+### Verified
+- Generated from internal 6ea5b35f. Every store id is the SHA-256 of its declaration (6,309 of
+  6,309; Pro 6,323 of 6,323), and both stores are byte-identical to 1.5.4's: the kernel fix changed
+  no declaration and no content id.
+- `lein reproduce --all` in this repository, with the fixed kernel: 53 of 53 rebuilt checkpoints
+  match their recorded content ids. The four milestones that need the Mathlib catalog were not
+  rebuilt.
+- The full suite of this repository, ten namespaces per JVM: 1,043 namespaces, 2,348 tests, 59,078
+  assertions, 0 failures, 0 errors. Pro: 1,336 namespaces, 4,203 tests, 0 failures, 0 errors (the
+  two Pro tests that read the open core's source by a repository path were fixed in the release
+  tooling and re-run on the final tree).
+- Internally, the fix passed the full suite (2,342 namespaces) once two tests that pinned the old
+  behaviour were updated: the reference shift in `rainbow.term-substitution-test`, and the
+  trusted-base line pin. Every internal checkpoint (272) replays through the fixed kernel with 0
+  failures and unchanged axiom sets.
+- `rainbow.kernel-eta-capture-test` fails on the 1.5.4 kernel (the two functions are equal and the
+  proof of `forall R : Prop, R` is accepted) and passes on this one.
+- The trusted base grows from 1,706 to 1,712 lines; the CI line-count check pins 1,712.
+
+## [1.5.4] - 2026-11-07
 
 Two fixes to `lein lp-view` and the LP certificate readers: the viewer still threw on numbers beyond
 a Java `long` although the 1.5.3 entry said it no longer did, and a misspelt instance key was ignored
