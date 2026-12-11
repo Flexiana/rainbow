@@ -55,8 +55,9 @@
 (defn goal-hash
   "Content id of a goal up to definitional unfolding and binder names: digests the environment id
   and the kernel normal forms of the goal's context types and target, so alpha-equivalent goals
-  share a hash. Remembered per environment. Returns a \"sha256:...\" string; attempt-key and the
-  failure cache key on it.
+  share a hash. A type whose normal form is over the kernel's budget is digested as itself, tagged
+  (proof/normal-key), so such goals hash apart unless they are the same term. Remembered per
+  environment. Returns a \"sha256:...\" string; attempt-key and the failure cache key on it.
 
   Example:
     (search/goal-hash env (proof/current-goal state))
@@ -66,8 +67,8 @@
    ::goal-hash environment [(mapv :goal/type (:goal/context goal)) (:goal/target goal)]
    #(canonical/content-id
      {:environment (reuse/environment-id environment)
-      :context (mapv (fn [local] (proof/normal environment (:goal/type local))) (:goal/context goal))
-      :target (proof/normal environment (:goal/target goal))})))
+      :context (mapv (fn [local] (proof/normal-key environment (:goal/type local))) (:goal/context goal))
+      :target (proof/normal-key environment (:goal/target goal))})))
 
 (defn state-hash
   "Content id of a whole proof state: its environment id, its universe parameters (sorted) and
@@ -380,7 +381,7 @@
   ([expression index depth]
    (case (first expression)
      :bound (= (second expression) (+ index depth))
-     (:sort :const) false
+     (:sort :const :nat) false
      :app (or (contains-free-bound? (second expression) index depth)
               (contains-free-bound? (nth expression 2) index depth))
      (:lam :pi)
@@ -1222,8 +1223,9 @@
         (if native-reducible-focus?
           (unfold-reducible-focus-head (:proof/environment state)
                                        (:goal/target goal))
-          (proof/normal (:proof/environment state)
-                                   (:goal/target goal)))
+          ;; read for its shape only; over the normalization budget, the whnf or the target itself
+          (or (proof/normal-or-whnf (:proof/environment state) (:goal/target goal))
+              (:goal/target goal)))
         lookup (when reuse-index
                  (reuse/query reuse-index (:proof/environment state)
                               (:goal/target goal) reuse-policy))

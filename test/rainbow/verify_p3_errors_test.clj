@@ -7,7 +7,9 @@
   - verify --bundle on an empty file, random bytes or a checkpoint says what the file is (the same
     reason share-bundle gives), not that its schema-version is nil;
   - verify --checkpoint on a proof bundle or an empty file says what the file is;
-  - a theorem's axioms are printed by alias, each with its id."
+  - a theorem's axioms are printed by alias, each with its id;
+  - a UTF-8 byte order mark before a bundle is skipped, and a read error that is not a file cut short
+    names the reader's message and line, not the cut-short advice (B-20261110-1, B-20261109-1)."
   (:require [clojure.string :as string]
             [clojure.test :refer [deftest is testing]]
             [rainbow.checkpoint :as checkpoint]
@@ -175,6 +177,63 @@
           (is (false? ok))
           (is (re-find #"the file is a checkpoint of schema 2, and this version reads schema 1 \(:day54/unsupported-schema\) -- Use the Rainbow release" text) text)
           (is (not (re-find #"above" text)) text)))
+      (finally (delete-tree dir)))))
+
+;; ------------------------------------------------------------ B-20261110-1, B-20261109-1
+
+(deftest a-byte-order-mark-before-a-bundle-is-skipped
+  ;; E2E 2026-11-10 T-N17, T-V01: verify --bundle and share-bundle said 'more than one EDN form'
+  (let [dir (temp-dir) plain (java.io.File. dir "plain.edn") bom (java.io.File. dir "bom.edn")
+        out (java.io.File. dir "out.edn") cp-bom (java.io.File. dir "checkpoint-bom.edn")]
+    (try
+      (main/write-bundle! (str plain) (bundle))
+      (spit bom (str "\uFEFF" (slurp plain)))
+      (is (= [(unchecked-byte 0xEF) (unchecked-byte 0xBB) (unchecked-byte 0xBF)]
+             (take 3 (java.nio.file.Files/readAllBytes (.toPath bom)))))
+      (is (= (main/read-bundle (str plain)) (main/read-bundle (str bom))))
+      (let [[ok text] (verify-bundles bom)]
+        (is (true? ok) text)
+        (is (not (re-find #"FAIL|more than one EDN form" text)) text))
+      (testing "share-bundle reads it too, as it reads the file without the mark"
+        (let [[result text] (share bom out)
+              out-plain (java.io.File. dir "out-plain.edn")
+              [result-plain] (share plain out-plain)]
+          (is (true? result) text)
+          (is (true? result-plain))
+          (is (not (re-find #"FAIL" text)) text)
+          (is (= (main/read-bundle (str out-plain)) (main/read-bundle (str out))))))
+      (testing "verify --checkpoint on it says it is a bundle, not a Symbol"
+        (let [[ok text] (verify-checkpoint bom)]
+          (is (false? ok))
+          (is (re-find #"the file is a proof bundle \(schema 1\), not a checkpoint" text) text)))
+      (testing "verify --checkpoint on a plain checkpoint with the mark names the mark"
+        (spit cp-bom (str "\uFEFF" (pr-str {:rainbow.checkpoint/schema-version 1 :rainbow.checkpoint/id "sha256:00"})))
+        (let [[ok text] (verify-checkpoint cp-bom)]
+          (is (false? ok))
+          (is (re-find #"is not a checkpoint this version reads: the file starts with a UTF-8 byte order mark \(U\+FEFF\).* -- Save the file without the mark" text) text)))
+      (finally (delete-tree dir)))))
+
+(deftest a-read-error-that-is-not-a-cut-short-file-names-the-reader-message
+  ;; E2E 2026-11-09 T-S05: #= in a bundle got 'Check that the file is complete (a copy cut short ...)'
+  (let [dir (temp-dir) dispatch (java.io.File. dir "dispatch.edn") ratio (java.io.File. dir "ratio.edn")
+        cut (java.io.File. dir "cut.edn") out (java.io.File. dir "out.edn")]
+    (try
+      (spit dispatch "{:rainbow.bundle/schema-version #=(+ 1 0)}")
+      (spit ratio "{:rainbow.bundle/schema-version 1\n :claims {} :x 1/0}")
+      (spit cut "{:rainbow.bundle/schema-version 1 :claims {")
+      (doseq [[f why] [[dispatch #"^not readable as a proof bundle: No dispatch macro for: = -- Check the EDN on line 1, where the reader stopped; "]
+                       [ratio #"^not readable as a proof bundle: Divide by zero -- Check the EDN on line 2, where the reader stopped; "]
+                       [cut #"^not readable as a proof bundle: EOF while reading.* -- Check that the file is complete \(a copy cut short"]]]
+        (testing (.getName ^java.io.File f)
+          (let [[ok text] (verify-bundles f) reason (reason-of text)]
+            (is (false? ok))
+            (is (re-find why (str reason)) text)
+            (when-not (= f cut) (is (not (re-find #"cut short" text)) text))
+            (is (not (raw? text)) text)
+            (testing "share-bundle gives the same reason"
+              (let [[result stext] (share f out)]
+                (is (false? result))
+                (is (= (str "FAIL share-bundle " f " -> " out " -- " reason "\n") stext)))))))
       (finally (delete-tree dir)))))
 
 ;; ------------------------------------------------------------ B-20261103-6

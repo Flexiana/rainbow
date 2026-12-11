@@ -182,6 +182,15 @@
       (is (= [{:alias "bundle/self-equal" :id id :resolved id :axioms [] :ok true}] (:claims data)))
       (is (= "bundle" (get-in data [:source :kind])))
       (is (= (environment/environment-id base) (:baseEnvironment data))))
+    (testing "the same bundle saved with a UTF-8 byte order mark is explored as the bundle (B-20261110-1, E2E T-V02)"
+      (let [f (str (tmp-dir "bundle-bom") ".edn")]
+        (spit f (str "\uFEFF" (pr-str bundle)))
+        (is (= (:claims data) (:claims (view/explore! f (tmp-dir "bundle-bom-page") {}))))))
+    (testing "a second form after the bundle is refused, not ignored (B-20261109-1)"
+      (let [f (str (tmp-dir "bundle-two") ".edn")]
+        (spit f (str (pr-str bundle) "\n" (pr-str bundle)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^the file holds more than one EDN form"
+                              (view/explore! f (tmp-dir "bundle-two-page") {})))))
     (testing "a claim whose recorded axioms differ from the kernel's is shown as not matching"
       (let [wrong (assoc-in bundle [:claims 'bundle/self-equal :axioms] #{"sha256:0"})]
         (is (= [false] (map :ok (:claims (view/explore! (write wrong) dir {})))))))
@@ -247,6 +256,44 @@
           (let [[code text] (run-explore checkpoint-file out "--roots" (str (:name (first direct-term-corpus/proofs))))]
             (is (= 0 code) text)
             (is (.exists (io/file out "index.html")))))))))
+
+;; B-20261110-1, B-20261109-1: explore reads its source and data files with rainbow.edn-text/read-one
+(deftest explore-reads-one-form-and-names-the-reader-error
+  (let [dir (tmp-dir "reader") _ (.mkdirs (io/file dir))
+        file (fn [name content] (let [f (io/file dir name)] (spit f content) (str f)))
+        out (str (io/file dir "page"))
+        bom-not-a-bundle (file "bom-not-a-bundle.edn" "\uFEFF{:hello \"not a bundle\"}")
+        two-forms (file "two.edn" "{:rainbow.bundle/schema-version 1}\n{:rainbow.bundle/schema-version 1}\n")
+        ratio (file "ratio.edn" "{:rainbow.bundle/schema-version 1\n :x 1/0}")
+        dispatch (file "dispatch.edn" "{:rainbow.bundle/schema-version #=(+ 1 0)}")
+        truncated (file "truncated.edn" "{:rainbow.bundle/schema-version 1 :base {:checkpoint \"artifacts/x")
+        checkpoint-file (file "small.edn.gz" "")]
+    (testing "the source file"
+      (doseq [[path why check] [[bom-not-a-bundle #"-- neither a proof bundle .* nor a checkpoint .*, but a map without either key -- " nil]
+                                [two-forms #"-- the file holds more than one EDN form \(another follows the first, which ends on line 1\) -- "
+                                 #"-- Check the file: keep one bundle or checkpoint per file\. "]
+                                [ratio #"-- not readable on line 2: Divide by zero -- " #"-- Check the EDN on line 2, where the reader stopped\. "]
+                                [dispatch #"-- not readable on line 1: No dispatch macro for: = -- " #"-- Check the EDN on line 1, where the reader stopped\. "]
+                                [truncated #"-- not readable: EOF while reading" #"-- Check that the file is complete \(a copy cut short"]]]
+        (testing path
+          (let [[code text] (run-explore path out)]
+            (is (= 1 code) text)
+            (is (actionable-failure? text path) text)
+            (is (re-find why text) text)
+            (when check (is (re-find check text) text))
+            (is (not (re-find #"a Symbol" text)) text)
+            (is (not (.exists (io/file out))) "no page is written")))))
+    (testing "a data file (--loop): a second form and a read error that is not a missing bracket"
+      (with-redefs [checkpoint/load-checkpoint (constantly {:status :replayed :environment (direct-term-corpus/build-environment)})]
+        (doseq [[path why] [[two-forms #"-- the file holds more than one EDN form .* -- Check that the --loop file holds one EDN value\."]
+                            [ratio #"-- not readable EDN on line 2: Divide by zero -- Check the EDN on line 2 of the --loop file, where the reader stopped\."]
+                            [truncated #"-- not readable EDN: EOF while reading.* -- Check that the --loop file is complete EDN, with every bracket closed\."]]]
+          (testing path
+            (let [[code text] (run-explore checkpoint-file out "--loop" path)]
+              (is (= 1 code) text)
+              (is (actionable-failure? text (str "--loop " path)) text)
+              (is (re-find why text) text)
+              (is (not (.exists (io/file out))) "no page is written"))))))))
 
 (deftest a-loop-record-for-an-alias-the-checkpoint-already-has-is-not-badged
   ;; B-20261102-6: install-loop-proofs skips a record whose alias the environment already has, so

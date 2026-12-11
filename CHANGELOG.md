@@ -3,6 +3,46 @@
 All notable changes to Rainbow's open core. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.6] - 2026-12-11
+
+A bug-fix release. `rewrite` no longer crashes on goals with numeral literals, a checkpoint whose file changed is
+always replayed again, and tactics, the REPL and the LP tools refuse bad input with a reason instead of a raw
+exception. The kernel is unchanged: the trusted base stays at 1,712 lines and no statement or content id changes.
+
+### Fixed
+- **`rewrite` crashed on goals with numeral literals (B-20261126-ux-1).** Any goal containing a literal it did not
+  replace threw `No matching clause: :nat`, including on correct steps. `induction` and the search's case steps had
+  the same gap.
+- **The checkpoint loader could report an old replay for a changed file (B-20261125-1).** Within one process,
+  `load-checkpoint` remembered a replay by path and modification time. A file changed without changing its
+  modification time got the earlier result, `:replayed`, although the new content had not been checked. The cache now
+  uses the SHA-256 of the exact bytes it parses. A fresh process always replayed the file, so a command run on its own
+  was not affected, and no theorem was accepted by the kernel because of this.
+- `rewrite` and `intro` crashed or gave the wrong reason when a term was too large to normalize; search skipped valid
+  steps because different goals of that kind shared one failure record, and an index query on such a goal stopped the
+  whole search (B-20261116-5, -6, -7, -23).
+- REPL: `search!` and `try!` refuse a value that is not a proof state, a tactic passed without being called is
+  refused by name, and `run-program` and `declare-theorem` return an unknown step as a rejection
+  (B-20261126-ux-2, -3, -4).
+- LP certificates and model descriptions: a scalar where a vector belongs, or a vector where a map belongs, is refused
+  with a documented reason; duplicate activity or resource names are refused (B-20261116-2, -3, -4).
+- `lein lp-view` failed on valid instances with a value of exactly `Long/MAX_VALUE`, and the proof renderer did not
+  print such a numeral (B-20261116-9, -29).
+- `lein lp-view` suggests a key only for a likely misspelling, and its refusal line gives the kernel's reason
+  (B-20261108-1, B-20261110-2).
+- `lein verify`, `share-bundle`, `explore` and `lp-view` accept files that start with a UTF-8 byte order mark, and
+  `lp-view` refuses a file with a second form instead of ignoring it (B-20261110-1, B-20261109-1).
+- The FAIL line of `lein verify` and `lein show` names a module's own declarations by alias (B-20261110-4).
+- Long proving runs keep a bounded cache of normal forms (B-20261028-13).
+- `scripts/run-suite-chunked.sh`: a resumed run reuses a passing chunk only for the same namespaces (B-20261116-1).
+- Docstrings that claimed more than their theorems prove are corrected: the two convergence modules say that their
+  predicates are vacuous or nearly so, four regression and metric modules name their positive-denominator condition,
+  and `rainbow.data.binary` describes powers of two correctly (B-20261125-8, -11, -22). The theorems are unchanged.
+
+### Changed
+- The README says that the whole suite in one JVM needs more than a 5 GB heap. `scripts/run-suite-chunked.sh 5` is
+  the supported way to run it at 5 GB (B-20261201-e2e-4).
+
 ## [1.5.5] - 2026-11-10
 
 A kernel fix: eta contraction could capture a variable, so the kernel treated two different functions

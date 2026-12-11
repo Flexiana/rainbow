@@ -98,6 +98,44 @@
     (if (= :app (first current)) (recur (second current) (into [(nth current 2)] arguments)) [current arguments])))
 
 (def ^:private memos (atom {}))
+(def ^:private normal-cache-node-limit
+  ;; Vector nodes retained by all normal-cache entries together, keys included.
+  ;; This bounds retention only, not the working heap of kernel/normalize.
+  200000)
+
+(defn- normal-entry-weight [expression value limit]
+  ;; Count shared subterms by identity, never by their expanded tree size.
+  ;; Summing per-entry counts conservatively overcounts cross-entry sharing.
+  (let [seen (java.util.IdentityHashMap.)]
+    (loop [pending [expression value]]
+      (cond
+        (> (.size seen) limit) (inc limit)
+        (empty? pending) (.size seen)
+        :else
+        (let [node (peek pending) rest (pop pending)]
+          (if (and (vector? node) (not (.containsKey seen node)))
+            (do (.put seen node true)
+                (recur (into rest (filter vector? node))))
+            (recur rest)))))))
+
+(defn- remember-normal! [environment expression value]
+  (let [weight (normal-entry-weight expression value normal-cache-node-limit)]
+    (when (<= weight normal-cache-node-limit)
+      (swap! memos update ::normal
+             (fn [[latest cache total :as current]]
+               ;; Extended tuple is private to ::normal. Other memo kinds keep
+               ;; [environment cache]; normal-form readers can still take two.
+               (let [same? (and (identical? latest environment) (integer? total))]
+                 (cond
+                   ;; Another worker may have inserted the same pure result.
+                   (and same? (contains? cache expression)) current
+                   (and same? (< (count cache) 256)
+                        (<= (+ total weight) normal-cache-node-limit))
+                   [environment (assoc cache expression value) (+ total weight)]
+                   ;; As with the entry-count cap, drop the old batch. Capacity
+                   ;; check and insertion share one atomic swap across workers.
+                   :else [environment {expression value} weight])))))))
+
 (defn memoized
   "A pure function of (environment, key), remembered for the latest environment: 256 results per
   `kind` (65536 for ::infer), so a search pays for a normal form, type or hash once.
@@ -105,6 +143,7 @@
   COMPUTE is a function of no arguments, called only on a miss. Returns the cached value, or
   COMPUTE's value (then remembered). A different environment, or a full cache, starts a fresh
   cache for that kind.
+  ::normal additionally bounds retained key/value vector nodes across the cache.
 
   Example:
     (proof/memoized :demo env :answer (fn [] 42))
@@ -114,13 +153,17 @@
     (if-let [hit (and (identical? latest environment) (find cache key))]
       (val hit)
       (let [value (compute)]
-        (swap! memos update kind (fn [[latest cache]] (if (and (identical? latest environment) (< (count cache) (if (= kind ::infer) 65536 256)))
-                                                        [latest (assoc cache key value)] [environment {key value}])))
+        (if (= kind ::normal)
+          (remember-normal! environment key value)
+          (swap! memos update kind (fn [[latest cache]] (if (and (identical? latest environment) (< (count cache) (if (= kind ::infer) 65536 256)))
+                                                          [latest (assoc cache key value)] [environment {key value}]))))
         value))))
 
 (defn normal
   "Untrusted search-side helper: the kernel's normal form of EXPRESSION in ENVIRONMENT (the :term
-  of kernel/normalize, with numerals given back in unary form), memoized per environment.
+  of kernel/normalize, with numerals given back in unary form), memoized per environment. The latest environment's
+  cache retains at most 256 entries and 200,000 vector nodes across keys and values;
+  larger results are returned unchanged but not retained. This is not a kernel heap limit.
   Returns the normal term, or nil when the kernel rejects the term or exceeds its budget.
 
   Example:
@@ -132,6 +175,39 @@
 (def ^:private numerals #{(second @#'kernel/zero-term) (second @#'kernel/succ-term)})
 (defn- head-view [environment expression]   ; the kernel's own whnf (read-only use), or nil
   (try (first (#'kernel/whnf* environment expression 100000 #{})) (catch clojure.lang.ExceptionInfo _ nil)))
+
+;; proof/normal gives nil when the kernel rejects a term or a budget runs out (the reduction budget,
+;; or the 1,000,000 unary numeral nodes: [:nat 1000001] alone exceeds it). Its consumers go through
+;; the two helpers below, or report :tactic/normalization-failed; none may read nil as a shape or
+;; hash it as a value (B-20261116-5, -6, -7, -23).
+(defn normal-or-whnf
+  "Untrusted search-side helper for a caller that reads only the outer shape of EXPRESSION (a Pi,
+  a sort, a head constant): proof/normal's normal form when it succeeds, else the kernel's weak-head
+  normal form (whnf, fuel 100,000), else nil. The whnf keeps numerals compact, so a type such as
+  x = 1000001, whose unary normal form is over the kernel's budget, still shows the Pi of Eq's
+  Leibniz body. Takes ENVIRONMENT and EXPRESSION; returns a core term definitionally equal to
+  EXPRESSION, or nil when neither form is available. A caller reports that nil as a failure
+  (tactics use :tactic/normalization-failed) and never reads it as a shape.
+
+  Example:
+    (proof/normal-or-whnf env [:sort [:zero]])
+    ;; => [:sort [:zero]]"
+  [environment expression]
+  (or (normal environment expression) (head-view environment expression)))
+
+(defn normal-key
+  "The value a content hash takes for EXPRESSION up to definitional unfolding: proof/normal's normal
+  form, or {:proof/unnormalized EXPRESSION} when normalization fails. A term is a vector, so the
+  tagged map never equals a normal form, and two expressions that do not normalize get the same key
+  only when they are the same term (alpha-equivalent: terms use de Bruijn indices). Takes
+  ENVIRONMENT and EXPRESSION; returns a core term or that map.
+
+  Example:
+    (proof/normal-key env [:sort [:zero]])
+    ;; => [:sort [:zero]]"
+  [environment expression]
+  (let [normal-form (normal environment expression)]
+    (if (some? normal-form) normal-form {:proof/unnormalized expression})))
 
 (defn rigid-view
   "The whnf of `expression` when its head fixes its normal form's outer shape (Pi, sort, bound

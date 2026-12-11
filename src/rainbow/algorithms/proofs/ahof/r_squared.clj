@@ -10,7 +10,8 @@
   variance (perfect fit), 0 means it does no better than predicting the mean.
   Proved native and axiom-free: R-squared as exact rational division of explained
   by total variance; a worked value; and that a model explaining all the variance
-  (explained = total) has R-squared = 1. The sum-of-squares computations are
+  (explained = total) has R-squared = 1 in the concrete case explained = total = 5.
+  For a positive total only: with total variance 0 nnrat/divide returns 0, not 1. The sum-of-squares computations are
   executable; what is proved is the explained-variance fraction.
 
   Requires nnrat/divide (division is the rational-division capability, composed

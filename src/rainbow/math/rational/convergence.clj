@@ -1,18 +1,19 @@
 (ns rainbow.math.rational.convergence
-  "Convergence of a nonnegative-rational distance sequence to its limit, with an
-  explicit rational modulus -- the analysis layer above the geometric contraction
-  bound. A distance sequence `seq : Nat -> nnrat` (the distance d(x_n, limit))
-  converges when, for every accuracy epsilon, a modulus tells how far to iterate:
+  "An epsilon-modulus predicate on a nonnegative-rational distance sequence
+  `seq : Nat -> nnrat` (the distance d(x_n, limit)) with an explicit modulus:
 
       converges-to seq modulus  :=
         forall epsilon. forall n. (modulus epsilon <= n) -> (seq n <= epsilon)
 
-  using the native Prop orders `nat/at-most` and `nnrat/at-most`. No absolute
-  value is needed (the distance is already nonnegative) and no reals are needed
-  (the modulus is Nat-valued). For a geometric contraction (seq n = gamma^n * d0
-  with rational gamma < 1) the modulus is the least n with gamma^n * d0 <=
-  epsilon, so convergence is exact rational/Nat data. Composed with a fixed-point
-  uniqueness result this gives proved value-iteration convergence.
+  using the native Prop orders `nat/at-most` and `nnrat/at-most`. It is NOT ordinary
+  convergence: epsilon ranges over every nonnegative rational, ZERO INCLUDED, so at
+  epsilon = 0 it asks seq n <= 0 for every n >= modulus 0 -- seq must be eventually
+  exactly zero. A geometric contraction (seq n = gamma^n * d0 with rational
+  0 < gamma < 1) never reaches zero, so no geometric contraction with d0 > 0 inhabits it
+  (for example seq n = 2^-n has no modulus at epsilon = 0). The reciprocal-ladder
+  predicates replace it: analysis/rate-null (rainbow.math.rational.nnrat.harmonic-convergence)
+  asks seq n <= 1/(k+1) after modulus k, and analysis/geometric-half-rate-null proves the
+  geometric case.
 
   Requires `nat/at-most` and `nnrat/at-most` in the environment."
   (:require [rainbow.module :as module]

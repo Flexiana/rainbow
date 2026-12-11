@@ -96,11 +96,15 @@
           (is (= 0 code) text)
           (is (string/includes? text "certify: certified 6") text)
           (is (string/includes? doc (string/trim (string/replace text dir "lp-view"))) text)))
-      (testing "the wrong certificate is rejected"
-        (let [[code text] (run-printing lp-view/run ["doc/examples/lp-instance.edn" "doc/examples/lp-certificate-wrong.edn"
-                                                     (str out "/wrong")])]
+      (testing "the wrong certificate is rejected with the documented line"
+        (is (string/includes? doc "lein lp-view doc/examples/lp-instance.edn doc/examples/lp-certificate-wrong.edn lp-view-wrong\n"))
+        (let [dir (str out "/wrong")
+              [code text] (run-printing lp-view/run ["doc/examples/lp-instance.edn" "doc/examples/lp-certificate-wrong.edn" dir])]
           (is (= 1 code) text)
-          (is (string/includes? text "certify: rejected") text)))
+          (is (string/includes? text "certify: rejected -- first failing step: x1, column price 1 >= margin 2") text)
+          ;; B-20261110-2: the line ended with milestone-support's internal "(Milestone declaration rejected)"
+          (is (not (string/includes? text "Milestone")) text)
+          (is (string/includes? doc (string/trim (string/replace text dir "lp-view-wrong"))) text)))
       (finally (delete-tree out)))))
 
 (deftest the-inline-lp-examples-certify

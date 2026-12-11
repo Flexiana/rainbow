@@ -95,23 +95,119 @@
                  (entries activities "activity" activity-keys)
                  (entries resources "resource" resource-keys)))))
 
-(defn check-description
-  "Structural faults a derivation would otherwise absorb without complaint."
-  [{:keys [activities resources plan prices] :as description}]
-  (let [known (set (activity-names description))
-        stray (undeclared-activities description)
-        unknown (unknown-keys description)]
+(defn- type-faults
+  "B-20261116-3: a field of the wrong type made check-description throw a raw
+  ClassCastException (keys of a vector :plan, :prices or :consumption) or
+  IllegalArgumentException (empty? of a number) instead of refusing. Each fault is
+  {:fault :detail :message}; the checks that read these fields run only when there is
+  none."
+  [description]
+  (if-not (map? description)
+    [{:fault :description-not-a-map
+      :message (str "A description is a map {:activities [..] :resources [..] :plan {..} :prices {..}}, not "
+                    (pr-str description) ".")}]
+    (let [{:keys [activities resources plan prices]} description
+          sequence-fault (fn [fault field value shape]
+                           (when-not (or (nil? value) (sequential? value))
+                             {:fault fault :detail [field]
+                              :message (str (pr-str field) " must be a vector of maps " shape ", not "
+                                            (pr-str value) ".")}))
+          entry-fault (fn [fault label xs shape]
+                        (when (sequential? xs)
+                          (let [bad (vec (keep-indexed (fn [i x] (when-not (map? x) i)) xs))]
+                            (when (seq bad)
+                              {:fault fault :detail bad
+                               :message (str label " " (string/join ", " bad) " must be a map " shape
+                                             ", not " (pr-str (nth xs (first bad))) ".")}))))
+          map-fault (fn [fault field value example]
+                      (when-not (or (nil? value) (map? value))
+                        {:fault fault :detail [field]
+                         :message (str (pr-str field) " must be a map " example ", not " (pr-str value)
+                                       (when (and (= :plan field) (sequential? value))
+                                         "; the vector :plan in column order is what derive-instance returns, while a description names each activity")
+                                       ".")}))
+          first-name (fn [xs fallback]
+                       (pr-str (or (when (sequential? xs) (some #(when (map? %) (:name %)) xs)) fallback)))
+          bad-consumption (when (sequential? resources)
+                            (vec (keep-indexed (fn [i r]
+                                                 (when (and (map? r) (some? (:consumption r))
+                                                            (not (map? (:consumption r))))
+                                                   i))
+                                               resources)))]
+      (vec (remove nil?
+                   [(sequence-fault :activities-not-a-vector :activities activities "{:name :margin}")
+                    (sequence-fault :resources-not-a-vector :resources resources "{:name :capacity :consumption}")
+                    (entry-fault :activity-not-a-map "activity" activities "{:name :margin}")
+                    (entry-fault :resource-not-a-map "resource" resources "{:name :capacity :consumption}")
+                    (when (seq bad-consumption)
+                      (let [i (first bad-consumption)]
+                        {:fault :consumption-not-a-map :detail bad-consumption
+                         :message (str ":consumption of resource " i " (" (pr-str (:name (nth resources i)))
+                                       ") must be a map from activity name to units used, such as {"
+                                       (first-name activities "a") " 1}, not "
+                                       (pr-str (:consumption (nth resources i))) ".")}))
+                    (map-fault :plan-not-a-map :plan plan
+                               (str "from activity name to units, such as {" (first-name activities "a") " 1}"))
+                    (map-fault :prices-not-a-map :prices prices
+                               (str "from resource name to price, such as {" (first-name resources "r") " 1}"))])))))
+
+(defn- duplicate-name-faults
+  "B-20261116-4: two activities (or resources) with one name are two columns (rows)
+  that every plan, consumption (price) entry naming it fills alike, so the bound is
+  reported for a plan the description does not state."
+  [description]
+  (let [repeated (fn [names] (vec (distinct (filter (comp #(< 1 %) (frequencies names)) names))))
+        activities (repeated (activity-names description))
+        resources (repeated (resource-names description))]
     (cond-> []
-      (seq unknown) (conj {:fault :unknown-key :detail unknown})
-      (empty? activities) (conj {:fault :no-activities})
-      (empty? resources) (conj {:fault :no-resources})
-      (seq stray) (conj {:fault :consumption-names-unknown-activity :detail (vec stray)})
-      (seq (remove known (keys plan)))
-      (conj {:fault :plan-names-unknown-activity
-             :detail (vec (remove known (keys plan)))})
-      (seq (remove (set (resource-names description)) (keys prices)))
-      (conj {:fault :price-names-unknown-resource
-             :detail (vec (remove (set (resource-names description)) (keys prices)))}))))
+      (seq activities)
+      (conj {:fault :duplicate-activity-name :detail activities
+             :message (str "activity names must be distinct, but " (string/join ", " (map pr-str activities))
+                           " names more than one activity, so a plan or consumption entry for it fills every one of their columns.")})
+      (seq resources)
+      (conj {:fault :duplicate-resource-name :detail resources
+             :message (str "resource names must be distinct, but " (string/join ", " (map pr-str resources))
+                           " names more than one resource, so a price for it applies to every one of their rows.")}))))
+
+(defn check-description
+  "Structural faults a derivation would otherwise absorb without complaint, or
+  could not read at all.
+
+  Returns a vector of {:fault <keyword> ...}, empty when there is none. A field of the
+  wrong type (:description-not-a-map, :activities-not-a-vector, :resources-not-a-vector,
+  :activity-not-a-map, :resource-not-a-map, :consumption-not-a-map, :plan-not-a-map,
+  :prices-not-a-map) is reported with its :message and stops the other checks;
+  otherwise :no-activities, :no-resources, :duplicate-activity-name,
+  :duplicate-resource-name, :consumption-names-unknown-activity,
+  :plan-names-unknown-activity and :price-names-unknown-resource. An :unknown-key fault
+  comes first whenever there is one.
+
+  Example:
+    (check-description {:activities [{:name \"a\" :margin 1}]
+                        :resources [{:name \"r\" :capacity 4 :consumption {\"a\" 1}}]
+                        :plan [3]})
+    ;; => [{:fault :plan-not-a-map :detail [:plan] :message \":plan must be a map ...\"}]"
+  [description]
+  (let [;; destructuring reads a list as key-value pairs, and an odd-length one throws
+        unknown (when (map? description) (unknown-keys description))
+        unknown-fault (when (seq unknown) [{:fault :unknown-key :detail unknown}])
+        types (type-faults description)]
+    (if (seq types)
+      (into (vec unknown-fault) types)
+      (let [{:keys [activities resources plan prices]} description
+            known (set (activity-names description))
+            stray (undeclared-activities description)]
+        (cond-> (vec unknown-fault)
+          (empty? activities) (conj {:fault :no-activities})
+          (empty? resources) (conj {:fault :no-resources})
+          true (into (duplicate-name-faults description))
+          (seq stray) (conj {:fault :consumption-names-unknown-activity :detail (vec stray)})
+          (seq (remove known (keys plan)))
+          (conj {:fault :plan-names-unknown-activity
+                 :detail (vec (remove known (keys plan)))})
+          (seq (remove (set (resource-names description)) (keys prices)))
+          (conj {:fault :price-names-unknown-resource
+                 :detail (vec (remove (set (resource-names description)) (keys prices)))}))))))
 
 (defn bound-described
   "Prove a bound for a DESCRIPTION rather than for a matrix.
@@ -133,6 +229,9 @@
         :message (str "The description has faults that would silently change the "
                       "derived instance: " (pr-str (mapv :fault faults))
                       (apply str (for [{:keys [message]} (:detail (first (filter #(= :unknown-key (:fault %)) faults)))]
+                                   (str " " message)))
+                      ;; B-20261116-3, -4: a type or duplicate-name fault says what to write
+                      (apply str (for [{:keys [message]} faults :when message]
                                    (str " " message))))
         :faults faults}
        (let [instance (derive-instance description)

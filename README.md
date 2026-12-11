@@ -86,7 +86,7 @@ lein explore <checkpoint-or-bundle> [out-dir]
                                      # Proof Explorer: a static page of the proofs, their dependencies and axioms
 lein lp-view <instance.edn> <certificate.edn> [out-dir]
                                      # check an LP optimality certificate and write the LP Certificate Viewer
-lein test                            # the whole suite (long; see below)
+lein test                            # the whole suite in one JVM: hours, and a 5 GB heap is not enough
 scripts/run-suite-chunked.sh 5       # the suite in fresh-JVM chunks of 5 namespaces
 ```
 

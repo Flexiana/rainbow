@@ -35,10 +35,15 @@ prove the plan optimal:
 lein lp-view doc/examples/lp-instance.edn doc/examples/lp-certificate-wrong.edn lp-view-wrong
 ```
 
-This prints a line starting `wrote lp-view-wrong/index.html and lp-view.json;
-certify: rejected` and exits with code 1. The page names the comparison that failed.
-(Both outputs are from the nightly end-to-end run on v1.5.3, which checks these same
-numbers.)
+```
+wrote lp-view-wrong/index.html and lp-view.json; certify: rejected -- first failing step: x1, column price 1 >= margin 2 -- kernel category :kernel/type-mismatch (Term does not inhabit expected type)
+```
+
+It exits with code 1. The line names the first comparison that failed: the prices
+value a unit of x1 at 1, less than its margin 2, so they do not prove that no plan
+earns more. The page shows every comparison, this one marked failed. The kernel's
+category and reason come last. (The test suite runs both commands and checks these
+lines.)
 
 ## The instance file
 

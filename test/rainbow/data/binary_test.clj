@@ -10,7 +10,9 @@
 
   This is the type + working recursor only; the Bin<->Nat interpretation and
   arithmetic are the next bricks (see the module docstring)."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io]
+            [clojure.string]
+            [clojure.test :refer [deftest is testing]]
             [rainbow.checkpoint :as checkpoint]
             [rainbow.data.binary :as binary]
             [rainbow.elaborate :as elaborate]
@@ -198,6 +200,21 @@
       (is (checks? e (refl 5) (eqn (bo (be (bo bz))) 5)) "to-nat 5")
       ;; 6 = bin-even(bin-odd(bin-odd bin-zero))
       (is (checks? e (refl 6) (eqn (be (bo (bo bz))) 6)) "to-nat 6"))))
+
+(deftest bit-length-comment-names-a-real-power-of-two
+  (testing "B-20261125-8: bin-even^k bin-zero denotes 0 for every k, so the bin/bit-length comment in
+            rainbow.data.binary writes 2^k as bin-even^k (bin-odd bin-zero), k + 1 constructors"
+    (let [e @env
+          eqn (fn [b k] (f/equality tl nat (to-nat b) (numeral k)))
+          refl (fn [k] (f/app (f/const* 'equality/reflexive [tl]) nat (numeral k)))
+          bitlen (fn [b k] (f/equality tl nat (c 'bin/bit-length b) (numeral k)))]
+      (is (checks? e (refl 0) (eqn (be bz) 0)) "bin-even^1 bin-zero is 0, not 2")
+      (is (checks? e (refl 0) (eqn (be (be (be bz))) 0)) "bin-even^3 bin-zero is 0, not 8")
+      (is (checks? e (refl 8) (eqn (be (be (be (bo bz)))) 8)) "bin-even^3 (bin-odd bin-zero) is 8")
+      (is (checks? e (refl 4) (bitlen (be (be (be (bo bz)))) 4)) "with k + 1 = 4 digit constructors")
+      (let [source (clojure.string/replace (slurp (clojure.java.io/resource "rainbow/data/binary.clj")) #"\s*;;\s*" " ")]
+        (is (not (re-find #"2\^k \(bin-even\^k bin-zero" source)) "no comment calls bin-even^k bin-zero 2^k")
+        (is (re-find #"on 2\^k \(bin-even\^k \(bin-odd bin-zero\), k \+ 1 constructors\)" source))))))
 
 (deftest bin-recursor-reduces
   (testing "Bin.rec reduces: constructor-count folds a concrete Bin to the right Nat"

@@ -84,6 +84,51 @@
   (is (= :lp-certificate/empty-instance (:error/category (refusal (assoc good :margins [] :plan [] :matrix [[] []])))))
   (is (= :lp-certificate/empty-instance (:error/category (refusal {:matrix [] :capacities [] :margins [1] :plan [1] :prices []})))))
 
+;; B-20261116-2 (W47 review, slice A): shape-problem counted :capacities and :margins before its
+;; vector check, so a scalar there threw "count not supported on this type" from certify and bound
+;; (both call shape-problem outside their try, which catches only ExceptionInfo), and from preflight.
+(deftest a-field-that-is-not-a-vector-is-refused-not-thrown
+  (testing "the reviewer's scenario: a scalar :capacities"
+    (let [r (lp/certify nil {:matrix [[1]] :capacities 5 :margins [1] :plan [1] :prices [1]}
+                        {:alias 'optimization/shape-scalar-capacities})]
+      (is (= [:rejected :lp-certificate/shape-mismatch :capacities 5]
+             ((juxt :status :error/category :field :actual) r)))
+      (is (= ":capacities must be a vector, not 5." (:message r)))))
+  (doseq [[field value] [[:capacities 5] [:margins :x] [:capacities "4 3"] [:margins {0 2 1 -1}]
+                         [:matrix 1] [:plan 3] [:prices :p] [:equalities 1] [:equality-prices 2]]]
+    (testing (pr-str field value)
+      (let [bad (assoc good field value)
+            expected [:rejected :lp-certificate/shape-mismatch field]
+            outcome (juxt :status :error/category :field)]
+        (is (= expected (outcome (lp/shape-problem bad))))
+        (is (string/starts-with? (:message (lp/shape-problem bad)) (str (pr-str field) " must be a vector, not ")))
+        ;; refused before the environment is read, so none is needed
+        (is (= expected (outcome (lp/certify nil bad {:alias 'optimization/shape-scalar}))))
+        (is (= expected (outcome (lp/bound nil bad {:alias 'optimization/shape-scalar-bound}))))
+        (is (= expected (outcome (lp/bound nil bad {:alias 'optimization/shape-scalar-scaled :integerize? true}))))))))
+
+(deftest the-public-readers-refuse-a-field-that-is-not-a-vector-as-ex-info
+  ;; the class of B-20261116-2: preflight counted :capacities and :margins, integer-scale and
+  ;; integerize concatenated every field, before anything checked they were vectors
+  (doseq [[label f] [["preflight" lp/preflight] ["integer-scale" lp/integer-scale] ["integerize" lp/integerize]]
+          [field value] [[:capacities 5] [:margins :x] [:matrix 1] [:plan {0 3}]]]
+    (testing (str label " " (pr-str field value))
+      (let [thrown (try (f (assoc good field value)) nil
+                        (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? thrown) "an ex-info, not a raw exception or a result")
+        (is (= [:lp-certificate/shape-mismatch field] ((juxt :error/category :field) (ex-data thrown))))
+        (is (= (str (pr-str field) " must be a vector, not " (pr-str value) ".") (some-> thrown ex-message))))))
+  (testing "a misspelt key is still reported first by preflight, as by shape-problem"
+    (let [thrown (try (lp/preflight (assoc good :capacities 5 :sence :minimize)) nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :lp-certificate/unknown-key (:error/category (ex-data thrown))))
+      (is (= :lp-certificate/unknown-key (:error/category (refusal (assoc good :capacities 5 :sence :minimize)))))))
+  (testing "control: well-formed data reads as before"
+    (is (= {:rows 2 :columns 2 :verdict :fits} (select-keys (lp/preflight good 1000000) [:rows :columns :verdict])))
+    (is (= 1 (lp/integer-scale good)))
+    (is (= [good 1] (lp/integerize good)))
+    (is (= 6 (lp/integer-scale {:matrix [[1/2 1/3]]})) "a partial instance, as in the docstring")))
+
 (deftest certify-and-bound-refuse-a-malformed-certificate-the-kernel-would-have-accepted
   (testing "the well-formed certificate is certified"
     (is (= :certified (:status (lp/certify @env good {:alias 'optimization/shape-good}))))
@@ -162,6 +207,44 @@
         (is (= 2 (count (re-seq #" -- " output))) "says what failed and what to check")
         (is (not (re-find #"Exception|Execution error|at rainbow\." output)) output)
         (is (not written?) "nothing is written")))))
+
+;; B-20261110-1 (E2E T-V03), B-20261109-1 (E2E T-S07, T-S03): lp-view reads its files with rainbow.edn-text/read-one
+(deftest lp-view-skips-a-byte-order-mark-and-reads-one-form
+  (let [certificate "{:plan [3 0] :prices [0 2]}"]
+    (testing "an instance or certificate saved with a UTF-8 byte order mark is certified, as without one"
+      (doseq [[label i c] [["instance" (str "\uFEFF" instance-text "\n") certificate]
+                           ["certificate" instance-text (str "\uFEFF" certificate "\n")]]]
+        (testing label
+          (let [[code output written?] (lp-view i c)]
+            (is (= [0 true] [code written?]) output)
+            (is (string/includes? output "certify: certified 6") output)))))
+    (testing "a comment after the map is not a second form"
+      (let [[code output] (lp-view (str instance-text " ; the E2E instance\n") certificate)]
+        (is (= 0 code) output)))
+    (testing "a second form after the map is refused, not silently ignored"
+      (doseq [[role i c] [["instance" (str instance-text " {:extra 1}\n") certificate]
+                          ["certificate" instance-text (str certificate "\n{:plan [9 9] :prices [9 9]}\n")]]]
+        (testing role
+          (let [[code output written?] (lp-view i c)
+                lines (remove string/blank? (string/split-lines output))]
+            (is (= [1 false] [code written?]) output)
+            (is (= 1 (count lines)) output)
+            (is (string/starts-with? (first lines) (str "FAIL lp-view " role " ")) output)
+            (is (string/includes? output "the file holds more than one EDN form (another follows the first, which ends on line 1)") output)
+            (is (string/includes? output (str "Keep only the " role " map in the file")) output)
+            (is (= 2 (count (re-seq #" -- " output))) output)
+            (is (not (string/includes? output "certify:")) output)))))
+    (testing "a read error that is not a missing bracket gets the reader's message, not the bracket advice"
+      (let [[code output written?] (lp-view "{:matrix [[1/0 1] [1 0]] :capacities [4 3] :margins [2 -1]}" certificate)]
+        (is (= [1 false] [code written?]) output)
+        (is (string/includes? output "FAIL lp-view instance ") output)
+        (is (string/includes? output "not readable EDN on line 1: Divide by zero -- Check the EDN on line 1, where the reader stopped.") output)
+        (is (not (string/includes? output "bracket")) output)
+        (is (= 2 (count (re-seq #" -- " output))) output)))
+    (testing "a file cut short still gets the bracket advice"
+      (let [[code output] (lp-view "{:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1]" certificate)]
+        (is (= 1 code) output)
+        (is (re-find #"not readable EDN: EOF while reading.* -- Check that the file is complete EDN, with every bracket closed\." output) output)))))
 
 (deftest lp-view-still-certifies-and-refuses-as-before
   (let [[code output written?] (lp-view instance-text "{:plan [3 0] :prices [0 2]}")]

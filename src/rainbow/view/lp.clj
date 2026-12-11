@@ -15,10 +15,10 @@
   is built from, every number of them confirmed by its own kernel check, so a refused certificate
   names the comparison that failed. Negative controls (the same checks with a number off by one)
   must be refused, or nothing is written."
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
+  (:require [clojure.java.io :as io]
             [clojure.string :as string]
             [rainbow.checkpoint :as checkpoint]
+            [rainbow.edn-text :as edn-text]
             [rainbow.elaborate :as elaborate]
             [rainbow.kernel :as kernel]
             [rainbow.math.logic.function :as f]
@@ -102,9 +102,9 @@
      :dual-objective (confirm env dual-objective dual)
      :objectives-equal (kcheck env (#'lp/computed-equivalence dual-objective (objective x)) (#'lp/seq-equiv dual-objective (objective x)))
      :gap (q (-' dual primal))
-     :controls {:objective-off-by-one (confirm env (objective x) (inc primal))
-                :activity-off-by-one (confirm env (f/app (row-activity x) [:nat 0]) (inc (dot (matrix 0) plan)))
-                :capacity-exceeded (decide env (#'lp/signed-literal (inc (rationalize (capacities 0)))) (f/app b [:nat 0]))}}))
+     :controls {:objective-off-by-one (confirm env (objective x) (inc' primal))
+                :activity-off-by-one (confirm env (f/app (row-activity x) [:nat 0]) (inc' (dot (matrix 0) plan)))
+                :capacity-exceeded (decide env (#'lp/signed-literal (inc' (rationalize (capacities 0)))) (f/app b [:nat 0]))}}))
 
 (defn- as-vectors
   "The data with every vector a Clojure vector, so that the steps can index it (EDN may hold a
@@ -126,8 +126,10 @@
   without a word, so `:sence :minimize` certified the plan for maximize and `:equality` for
   :equalities dropped the equality row): in the instance file, anything but the LP's keys and the
   page text; in the certificate file, anything but :plan :prices :equality-prices; in an entry of
-  :variables, anything but :name :label. The message names the key and the nearest known one, and
-  a key that belongs in the other file says so. (An unknown key inside an equality is refused by
+  :variables, anything but :name :label. The message names the key and, when it looks like a
+  misspelling (B-20261108-1), the nearest known one; any other key is \"not a key lp-view reads\",
+  a key that is not a keyword is answered that keys are keywords, and a key that belongs in the
+  other file says so. (An unknown key inside an equality is refused by
   shape-problem, which checked-data calls next.)
 
   instance and certificate are the two files' EDN maps. The refusal is {:status :rejected
@@ -141,7 +143,7 @@
   [instance certificate]
   (let [instance-known (into lp/instance-keys page-keys)
         problem (fn [what m known other other-file]
-                  (when-let [{:keys [key nearest message]} (lp/unknown-key m known what)]
+                  (when-let [{:keys [key nearest message]} (lp/unknown-key m known what nil "lp-view")]
                     {:status :rejected :error/category :lp-certificate/unknown-key :key key :nearest nearest
                      :message (if (contains? other key)
                                 (str "unknown " what " " (pr-str key) "; " (pr-str key) " belongs in the " other-file " file")
@@ -150,7 +152,7 @@
         (problem "certificate key" certificate lp/certificate-keys instance-known "instance")
         (when (sequential? (:variables instance))
           (some (fn [[j v]]
-                  (when-let [{:keys [key nearest message]} (and (map? v) (lp/unknown-key v variable-keys "key" (str ":variables entry " j)))]
+                  (when-let [{:keys [key nearest message]} (and (map? v) (lp/unknown-key v variable-keys "key" (str ":variables entry " j) "lp-view"))]
                     {:status :rejected :error/category :lp-certificate/unknown-key :key key :nearest nearest :message message}))
                 (map-indexed vector (:variables instance)))))))
 
@@ -159,7 +161,7 @@
   when the shape is wrong (rainbow.or.lp-certificate/shape-problem): a plan or price vector of the
   wrong length or an entry that is not an exact rational is refused before anything is checked or
   written, never shown as certified. A key lp-view does not read is refused the same way, naming it
-  and the nearest known key (unknown-key-problem, B-20261104-1).
+  and, for a misspelling, the nearest known key (unknown-key-problem, B-20261104-1, B-20261108-1).
 
   Returns the merged map {:matrix :capacities :margins :plan :prices}, with :sense :equalities
   :equality-prices when given, every vector a Clojure vector; the page text is left out. The
@@ -363,17 +365,32 @@
   (ex-info why {:lp-view/fail {:what what :why why :check check}}))
 
 (defn- read-map
-  "The EDN map in the file at path, or a failure naming the file."
+  "The one EDN map in the file at path (read by rainbow.edn-text/read-one: a leading byte order mark is
+  skipped, a second form is refused), or a failure naming the file."
   [role path]
   (let [what (str role " " path) file (io/file path)]
     (when-not (.exists file)
       (throw (failure what "no such file" (str "Check the path of the " role " file."))))
     (when-not (.isFile file)
       (throw (failure what "not a file" (str "Name the " role " EDN file, not a directory."))))
-    (let [value (try (edn/read-string (slurp file))
+    (let [text (try (slurp file)
+                    (catch Exception e
+                      (throw (failure what (str "not readable: " (or (.getMessage e) (.getName (class e))))
+                                      "Check that the file is readable."))))
+          ;; B-20261110-1, B-20261109-1: a leading byte order mark is skipped, a second form is refused, and
+          ;; the bracket advice is given only when the reader ran out of text
+          value (try (edn-text/read-one text)
                      (catch Exception e
-                       (throw (failure what (str "not readable EDN: " (or (.getMessage e) (.getName (class e))))
-                                       "Check that the file is complete EDN, with every bracket closed."))))]
+                       (let [{:edn-text/keys [problem eof? line]} (ex-data e)
+                             message (or (.getMessage e) (.getName (class e)))]
+                         (throw (cond (= :more-than-one-form problem)
+                                      (failure what message (str "Keep only the " role " map in the file; lp-view reads one map from each file."))
+                                      (and (= :unreadable problem) (not eof?))
+                                      (failure what (str "not readable EDN on line " line ": " message)
+                                               (str "Check the EDN on line " line ", where the reader stopped."))
+                                      :else
+                                      (failure what (str "not readable EDN: " message)
+                                               "Check that the file is complete EDN, with every bracket closed."))))))]
       (when-not (map? value)
         (throw (failure what (str "not an EDN map but " (if (nil? value) "an empty file" (pr-str (type value))))
                         (if (= "instance" role)

@@ -311,7 +311,10 @@
   :reuse/term (the constant at the target's universe levels), :reuse/score, :reuse/concepts,
   :reuse/dependencies, :reuse/axioms and :reuse/source. An environment other than the index's
   gives {:status :rejected :error/category :reuse/environment-mismatch :expected ... :actual ...
-  :candidates []}.
+  :candidates []}. A target whose normal form is over the kernel's budget (a reduction limit, or a
+  numeral over the 1,000,000 unary nodes) has no type key and matches nothing: {:status :rejected
+  :error/category :reuse/normalization-failed :reuse/type-key nil :candidates [] :examined 0
+  :returned 0}; search/prove skips that lookup and goes on.
 
   Example:
     ;; index = (reuse/build-index env {:include-ids [id]}), id an axiom-free theorem
@@ -328,13 +331,18 @@
         :actual environment-id
         :candidates []}
        (let [target-universes (ordered-level-parameters target)
-             type-key (proof/memoized ::type-key checked-environment [target target-universes]
-                                      #(normalized-type-key checked-environment target target-universes
-                                                            {:incremental? true :normal (fn [] (proof/normal checked-environment target))}))
+             ;; nil when the target's normal form is over the kernel's budget (B-20261116-5)
+             type-key (try
+                        (proof/memoized ::type-key checked-environment [target target-universes]
+                                        #(normalized-type-key checked-environment target target-universes
+                                                              {:incremental? true :normal (fn [] (proof/normal checked-environment target))}))
+                        (catch clojure.lang.ExceptionInfo exception
+                          (when-not (= :reuse/normalization-failed (:error/category (ex-data exception)))
+                            (throw exception))))
              entries-by-id (:by-id (index-view index))
              target-dependencies (term/constants target)
              candidates
-             (->> (get-in index [:reuse/by-type type-key] [])
+             (->> (when type-key (get-in index [:reuse/by-type type-key] []))
                   (map entries-by-id)
                   (filter #(eligible? % policy))
                   (filter #(= (count (:reuse/type-universes %))
@@ -368,11 +376,18 @@
                                 (:failed-uses score)
                                 (:reuse/declaration-id candidate)])))
                   vec)]
-         {:status :matched
-          :reuse/type-key type-key
-          :candidates candidates
-          :examined (count (get-in index [:reuse/by-type type-key] []))
-         :returned (count candidates)})))))
+         (if (nil? type-key)
+           {:status :rejected
+            :error/category :reuse/normalization-failed
+            :reuse/type-key nil
+            :candidates []
+            :examined 0
+            :returned 0}
+           {:status :matched
+            :reuse/type-key type-key
+            :candidates candidates
+            :examined (count (get-in index [:reuse/by-type type-key] []))
+            :returned (count candidates)}))))))
 
 (defn query-related
   "Ranks checked theorem constants as bounded global application seeds.

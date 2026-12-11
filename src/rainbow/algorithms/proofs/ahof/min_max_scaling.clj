@@ -8,7 +8,9 @@
   bounds every value into [0, 1] (useful for image pixels, neural-net inputs, and
   bounded activations), at the cost of sensitivity to outliers. Proved native and
   axiom-free: the scaled value as exact rational division of the offset by the
-  range; a worked scaling; and that the maximum (offset = range) maps to 1. The
+  range; a worked scaling; and that the maximum maps to 1 in the concrete case
+  offset = range = 4. For a positive range only: when max = min the range is 0
+  and nnrat/divide returns 0, so a constant feature scales to 0, not 1. The
   min, max, and offset computations are executable; what is proved is the
   normalizing division.
 

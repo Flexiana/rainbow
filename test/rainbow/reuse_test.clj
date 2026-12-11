@@ -72,6 +72,25 @@
     (is (= (:reuse/quarantined index)
            (:reuse/quarantined (reuse/build-index checked-environment))))))
 
+(deftest query-and-search-skip-a-target-over-the-normalization-budget
+  ;; B-20261116-5: the normal form of Pi (x : Nat), x = 1000001 exceeds the kernel's 1,000,000
+  ;; :max-unary-nodes. reuse/query threw :reuse/normalization-failed, and search/prove with a
+  ;; :reuse-index threw it at the root instead of returning :blocked.
+  (let [environment (inductive/build-environment)
+        nat (f/const* 'data/Nat [])
+        target (:term (elaborate/core-expression
+                       environment (f/forall [['x nat]] (f/equality [:succ [:zero]] nat 'x [:nat 1000001]))))
+        index (reuse/build-index environment {:incremental? true})
+        query (reuse/query index environment target)
+        result (search/prove (:state (proof/start environment target)) {:states 8 :reuse-index index})]
+    (is (nil? (proof/normal environment target)) "precondition")
+    (is (= :rejected (:status query)))
+    (is (= :reuse/normalization-failed (:error/category query)))
+    (is (= [] (:candidates query)))
+    (is (= 0 (:examined query) (:returned query)))
+    (is (= :blocked (:status result)) "the statement is false; the search ends without throwing")
+    (is (pos? (get-in result [:telemetry :reuse-lookups])))))
+
 (deftest retrieval-rejects-an-environment-other-than-its-snapshot
   (let [training (held-out-retrieval/train)
         checked-environment (:environment training)

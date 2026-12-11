@@ -133,3 +133,78 @@
         (is (string/includes? (:message result) detail) (:message result)))))
   (testing "control: the description spelt right has no fault"
     (is (= [] (model/check-description order-acceptance-description)))))
+
+(deftest a-field-of-the-wrong-type-is-a-fault-not-an-exception
+  ;; B-20261116-3 (W47 review, slice A): check-description called keys on a vector :plan, :prices or
+  ;; :consumption and threw a raw ClassCastException; bound-described has no try
+  (doseq [[label description fault message]
+          [["the reviewer's scenario: a vector :plan"
+            {:activities [{:name "a" :margin 1}]
+             :resources [{:name "r" :capacity 4 :consumption {"a" 1}}]
+             :plan [3]}
+            :plan-not-a-map ":plan must be a map from activity name to units, such as {\"a\" 1}, not [3]; the vector :plan in column order is what derive-instance returns"]
+           ["the derived vector :plan handed back" (assoc order-acceptance-description :plan [1 1 1 1])
+            :plan-not-a-map ":plan must be a map from activity name to units, such as {\"order-A\" 1}, not [1 1 1 1]"]
+           ["a vector :prices" (assoc order-acceptance-description :prices [0 0 8 6 9 0 0])
+            :prices-not-a-map ":prices must be a map from resource name to price, such as {\"machine-hours\" 1}, not [0 0 8 6 9 0 0]."]
+           ["a vector :consumption" (assoc-in order-acceptance-description [:resources 1 :consumption] [1 2])
+            :consumption-not-a-map ":consumption of resource 1 (\"finishing-hours\") must be a map from activity name to units used, such as {\"order-A\" 1}, not [1 2]."]
+           ["a number for :activities" (assoc order-acceptance-description :activities 5)
+            :activities-not-a-vector ":activities must be a vector of maps {:name :margin}, not 5."]
+           ["a map for :resources" (assoc order-acceptance-description :resources {:name "machine-hours" :capacity 10})
+            :resources-not-a-vector ":resources must be a vector of maps {:name :capacity :consumption}, not "]
+           ["a string activity" (assoc-in order-acceptance-description [:activities 2] "rush-job")
+            :activity-not-a-map "activity 2 must be a map {:name :margin}, not \"rush-job\"."]
+           ["a number resource" (assoc-in order-acceptance-description [:resources 0] 10)
+            :resource-not-a-map "resource 0 must be a map {:name :capacity :consumption}, not 10."]
+           ["a vector description" [order-acceptance-description]
+            :description-not-a-map "A description is a map {:activities [..] :resources [..] :plan {..} :prices {..}}, not ["]
+           ["an odd-length list description" '(:activities [] :resources)
+            :description-not-a-map "A description is a map"]]]
+    (testing label
+      (let [faults (model/check-description description)
+            result (model/bound-described nil description {:alias 'optimization/wrong-type-described})]
+        (is (= [fault] (mapv :fault faults)))
+        (is (= [:rejected :lp-model/malformed-description [fault]]
+               [(:status result) (:error/category result) (mapv :fault (:faults result))]))
+        (is (string/includes? (:message result) message) (:message result)))))
+  (testing "a misspelt key is still reported, before the type fault"
+    (is (= [:unknown-key :plan-not-a-map]
+           (mapv :fault (model/check-description (assoc order-acceptance-description :plan [1] :prics {}))))))
+  (testing "control: an absent :plan, :prices or :consumption is not a fault (it reads as zero)"
+    (is (= [] (model/check-description (dissoc order-acceptance-description :plan :prices))))
+    (is (= [] (model/check-description (update-in order-acceptance-description [:resources 6] dissoc :consumption))))))
+
+;; B-20261116-4 (W47 review, slice A): two activities named "chairs" made two columns that the one plan
+;; entry and the one consumption entry both filled, and the bound was reported for that derived plan
+(def ^:private two-chairs
+  {:activities [{:name "chairs" :margin 3} {:name "chairs" :margin 5}]
+   :resources [{:name "wood" :capacity 10 :consumption {"chairs" 1}}]
+   :plan {"chairs" 5}})
+
+(deftest a-name-declared-twice-is-a-fault
+  (testing "the reviewer's scenario: one plan entry for two columns"
+    (is (= {:matrix [[1 1]] :margins [3 5] :plan [5 5]}
+           (select-keys (model/derive-instance two-chairs) [:matrix :margins :plan]))
+        "what the derivation makes of it: a plan of 5 + 5 chairs, stated as 5")
+    (let [faults (model/check-description two-chairs)
+          result (model/bound-described nil two-chairs {:alias 'optimization/duplicate-described})]
+      (is (= [{:fault :duplicate-activity-name :detail ["chairs"]}] (mapv #(dissoc % :message) faults)))
+      (is (= [:rejected :lp-model/malformed-description] ((juxt :status :error/category) result)))
+      (is (string/includes? (:message result) "activity names must be distinct, but \"chairs\" names more than one activity") (:message result))))
+  (testing "two resources with one name: one price for both rows"
+    (let [description (update order-acceptance-description :resources conj
+                              {:name "machine-hours" :capacity 3 :consumption {"setup" 1}})
+          faults (model/check-description description)]
+      (is (= [{:fault :duplicate-resource-name :detail ["machine-hours"]}] (mapv #(dissoc % :message) faults)))
+      (is (string/includes? (:message (model/bound-described nil description {:alias 'optimization/duplicate-resource}))
+                            "a price for it applies to every one of their rows"))))
+  (testing "both, each name reported once however often it repeats"
+    (is (= [[:duplicate-activity-name ["chairs"]] [:duplicate-resource-name ["wood"]]]
+           (mapv (juxt :fault :detail)
+                 (model/check-description (-> two-chairs
+                                              (update :activities conj {:name "chairs" :margin 1})
+                                              (update :resources conj {:name "wood" :capacity 1})))))))
+  (testing "control: distinct names have no fault"
+    (is (= [] (model/check-description (assoc-in two-chairs [:activities 1 :name] "tables"))))
+    (is (= [] (model/check-description order-acceptance-description)))))

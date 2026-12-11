@@ -478,7 +478,7 @@ This file is generated from the source tree; do not edit it by hand.
 | namespace | |
 |---|---|
 | [`rainbow.math.rational.bellman`](../src/rainbow/math/rational/bellman.clj) | Finite fixed-policy Bellman evaluation over nonnegative rational proof data. |
-| [`rainbow.math.rational.convergence`](../src/rainbow/math/rational/convergence.clj) | Convergence of a nonnegative-rational distance sequence to its limit, with an explicit rational modulus -- the analysis layer above the geometric contraction bound. |
+| [`rainbow.math.rational.convergence`](../src/rainbow/math/rational/convergence.clj) | An epsilon-modulus predicate on a nonnegative-rational distance sequence `seq : Nat -> nnrat` (the distance d(x_n, limit)) with an explicit modulus: converges-to seq modulus := forall epsilon. |
 | [`rainbow.math.rational.division`](../src/rainbow/math/rational/division.clj) | Exact division of nonnegative rationals. |
 | [`rainbow.math.rational.value`](../src/rainbow/math/rational/value.clj) | Exact nonnegative-rational worked values, proven through cross-product equivalence rather than pair equality. |
 
@@ -655,7 +655,7 @@ This file is generated from the source tree; do not edit it by hand.
 | [`rainbow.math.rational.signed.close-product`](../src/rainbow/math/rational/signed/close_product.clj) | Brick 4 (band) of limit-product: the product close-band. |
 | [`rainbow.math.rational.signed.close-radius-monotone`](../src/rainbow/math/rational/signed/close_radius_monotone.clj) | Band weakening: a closeness band only widens with its radius. |
 | [`rainbow.math.rational.signed.constrained-duality`](../src/rainbow/math/rational/signed/constrained_duality.clj) | Lagrangian duality with a CONCRETE penalty: an explicit finite constraint system with explicit multipliers. |
-| [`rainbow.math.rational.signed.convergence`](../src/rainbow/math/rational/signed/convergence.clj) | Real-analysis roadmap step 5: the epsilon-N convergence predicate over signed-rational sequences, and the SQUEEZE THEOREM -- the first genuinely-frontier analysis result and the checkpoint that the epsilon-N machinery go |
+| [`rainbow.math.rational.signed.convergence`](../src/rainbow/math/rational/signed/convergence.clj) | Real-analysis roadmap step 5: an epsilon-N predicate over signed-rational sequences and the SQUEEZE THEOREM's proof shape through it. |
 | [`rainbow.math.rational.signed.convergent-bounded`](../src/rainbow/math/rational/signed/convergent_bounded.clj) | Brick 1 of analysis/limit-product: a convergent sequence is bounded. |
 | [`rainbow.math.rational.signed.convergent-bounded-below`](../src/rainbow/math/rational/signed/convergent_bounded_below.clj) | Brick 1 of analysis/limit-reciprocal: a convergent sequence is bounded BELOW near its limit. |
 | [`rainbow.math.rational.signed.convex-closure`](../src/rainbow/math/rational/signed/convex_closure.clj) | Closure properties of signed-rational convexity -- the algebra that makes a convex objective composable from convex parts (the convex-optimization bedrock). |

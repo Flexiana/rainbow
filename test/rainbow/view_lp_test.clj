@@ -227,3 +227,26 @@
     (is (some-> (string/index-of html tag) (< (string/index-of html "<style>"))) "in the head, before the styles")
     (is (string/includes? html "@media (max-width: 820px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }"))
     (is (string/includes? html ".tablebox { overflow-x: auto;") "wide tables scroll inside their box, not the page")))
+
+(deftest long-max-negative-controls-do-not-prevent-a-page
+  ;; Isolate each inc site: objective, activity, capacity. A BigInt already past
+  ;; Long/MAX_VALUE did not expose this boundary in the earlier regression.
+  (doseq [[label instance certificate]
+          [["objective" {:matrix [[1]] :capacities [1] :margins [Long/MAX_VALUE]}
+            {:plan [1] :prices [Long/MAX_VALUE]}]
+           ["activity" {:matrix [[Long/MAX_VALUE]] :capacities [9223372036854775808N] :margins [0]}
+            {:plan [1] :prices [0]}]
+           ["capacity" {:matrix [[1]] :capacities [Long/MAX_VALUE] :margins [0]}
+            {:plan [0] :prices [0]}]
+           ["all three" {:matrix [[1]] :capacities [Long/MAX_VALUE] :margins [1]}
+            {:plan [Long/MAX_VALUE] :prices [1]}]]]
+    (testing label
+      (let [data (lp-view/view-data @env instance certificate)
+            example (first (:examples data))
+            dir (.toFile (java.nio.file.Files/createTempDirectory "lp-long-max" (make-array java.nio.file.attribute.FileAttribute 0)))]
+        (is (= :certified (get-in example [:certify :status])))
+        (is (every? #{:checked} (kernel-marks (:steps example))))
+        (is (every? #(= :rejected (:kernel %)) (vals (get-in example [:steps :controls]))))
+        (view/write-page! (.getPath dir) "scripts/lp-view.html" "lp-view.json" data false)
+        (is (.isFile (io/file dir "index.html")))
+        (is (= (view/json data) (slurp (io/file dir "lp-view.json"))))))))

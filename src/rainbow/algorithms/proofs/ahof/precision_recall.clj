@@ -11,7 +11,9 @@
   and F1. Proved native and axiom-free: precision and recall as exact rational
   divisions of the true-positive count by predicted-positives and
   actual-positives respectively; worked values; and that a classifier with no false
-  positives has precision 1. The confusion-matrix tallies are executable; what is
+  positives has precision 1 in the concrete case of 5 true positives. It needs at
+  least one true positive: with none and no false positives nnrat/divide returns 0,
+  not 1. The confusion-matrix tallies are executable; what is
   proved is the precision/recall fractions.
 
   Requires nnrat/add, nnrat/divide (division is the rational-division capability,

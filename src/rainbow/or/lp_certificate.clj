@@ -253,7 +253,8 @@
 ;; so a misspelt optional key changed the LP that was checked without a word:
 ;; `:sence :minimize` certified the plan for MAXIMIZE, and `:equality` for
 ;; :equalities dropped the equality row. A key outside these sets is refused,
-;; naming the nearest known key.
+;; naming the nearest known key when the key looks like a misspelling of it
+;; (B-20261108-1: a key like nothing known got a 'did you mean' for an unrelated key).
 
 (def instance-keys
   "The keys of an LP instance: :matrix :capacities :margins, optionally :sense and :equalities."
@@ -267,14 +268,26 @@
 
 (defn- key-name [k] (if (or (keyword? k) (symbol? k)) (name k) (str k)))
 
-(defn- edit-distance [^String a ^String b]
+(defn- edit-distance
+  "The number of single-letter insertions, deletions, substitutions and swaps of two adjacent
+  letters that turn a into b (optimal string alignment distance). A swap counts as one edit, so
+  :plna is one edit from :plan (B-20261108-1: misspelt-key? now decides whether a refusal
+  suggests a key, and a swapped pair is the commonest misspelling)."
+  [^String a ^String b]
   (let [n (count b)]
-    (peek (reduce (fn [previous i]
-                    (reduce (fn [row j]
-                              (conj row (min (inc (peek row)) (inc (previous (inc j)))
-                                             (+ (previous j) (if (= (.charAt a i) (.charAt b j)) 0 1)))))
-                            [(inc i)] (range n)))
-                  (vec (range (inc n))) (range (count a))))))
+    (peek (first
+           (reduce (fn [[previous before] i]
+                     [(reduce (fn [row j]
+                                (let [best (min (inc (peek row)) (inc (previous (inc j)))
+                                                (+ (previous j) (if (= (.charAt a i) (.charAt b j)) 0 1)))]
+                                  (conj row (if (and (pos? i) (pos? j)
+                                                     (= (.charAt a i) (.charAt b (dec j)))
+                                                     (= (.charAt a (dec i)) (.charAt b j)))
+                                              (min best (inc (before (dec j))))
+                                              best))))
+                              [(inc i)] (range n))
+                      previous])
+                   [(vec (range (inc n))) nil] (range (count a)))))))
 
 (defn nearest-key
   "The key of `known` whose name is closest to the name of `k` (edit distance, ties
@@ -291,9 +304,10 @@
 
 (defn misspelt-key?
   "True when `k` is not in `known` but is within a few edits of a known key: at most
-  two fifths of the longer name, and at least one. Used where a map may carry
-  metadata that is deliberately left out (the LP report verifiers), so that only a
-  key that looks like a misspelling is refused there.
+  two fifths of the longer name, and at least one (a swap of two adjacent letters is one
+  edit). Used where a map may carry metadata that is deliberately left out (the LP report
+  verifiers), so that only a key that looks like a misspelling is refused there, and by
+  unknown-key to decide whether to suggest a key.
 
   k is a key and known a set of keys. Returns true or false (false for a key in known, and when
   known is empty).
@@ -308,20 +322,33 @@
 
 (defn unknown-key
   "nil when every key of the map `m` is in `known`; otherwise {:key k :nearest c :message s}
-  for the first unknown key k (in printed order), c the nearest known key. `what`
-  names the map in the message (\"instance key\", \"key\"); the optional `where` is added to it as
-  \" in <where>\" (such as \"equality 0\").
+  for the first unknown key k (in printed order). c is the nearest known key when k looks
+  like a misspelling of it (misspelt-key?), and the message then asks \"did you mean c?\";
+  otherwise c is nil and the message says k is not a key that is read (B-20261108-1: a key
+  like nothing known, :zzz, got \"did you mean :sense?\"). A key that is not a keyword (a
+  string \"sense\") is answered that keys are keywords. `what` names the map in the message
+  (\"instance key\", \"key\"); the optional `where` is added to it as \" in <where>\" (such
+  as \"equality 0\"), and the optional `reader` names what does not read the key (\"lp-view\").
 
   Example:
     (lp/unknown-key {:sence :minimize :matrix [[1]]} lp/instance-keys \"instance key\")
-    ;; => {:key :sence :nearest :sense :message \"unknown instance key :sence; did you mean :sense?\"}"
-  ([m known what] (unknown-key m known what nil))
-  ([m known what where]
+    ;; => {:key :sence :nearest :sense :message \"unknown instance key :sence; did you mean :sense?\"}
+    (lp/unknown-key {:zzz 1 :matrix [[1]]} lp/instance-keys \"instance key\" nil \"lp-view\")
+    ;; => {:key :zzz :nearest nil :message \"unknown instance key :zzz; it is not a key lp-view reads\"}"
+  ([m known what] (unknown-key m known what nil nil))
+  ([m known what where] (unknown-key m known what where nil))
+  ([m known what where reader]
    (when-let [k (first (sort-by pr-str (remove #(contains? known %) (keys m))))]
-     (let [c (nearest-key k known)]
+     (let [c (when (misspelt-key? k known) (nearest-key k known))
+           example (first (sort-by key-name known))]
        {:key k :nearest c
-        :message (str "unknown " what " " (pr-str k) (when where (str " in " where))
-                      "; did you mean " (pr-str c) "?")}))))
+        :message (str "unknown " what " " (pr-str k) (when where (str " in " where)) "; "
+                      (cond
+                        (and c (keyword? k)) (str "did you mean " (pr-str c) "?")
+                        c (str "keys are keywords: did you mean " (pr-str c) "?")
+                        (and (not (keyword? k)) example) (str "keys are keywords, such as " (pr-str example))
+                        reader (str "it is not a key " reader " reads")
+                        :else "it is not a key that is read here"))}))))
 
 (defn misspelt-key
   "Like unknown-key, but only for a key that looks like a misspelling of a known one
@@ -343,7 +370,8 @@
   (let [known (into instance-keys certificate-keys)
         refuse (fn [{:keys [key nearest message]} field]
                  {:status :rejected :error/category :lp-certificate/unknown-key :field field
-                  :message (str message " The keys are " (string/join " " (map pr-str (sort known)))
+                  :message (str message (when-not (string/ends-with? message "?") ".")
+                                " The keys are " (string/join " " (map pr-str (sort known)))
                                 ", and {:row :value} in each equality; a key nothing reads would change the LP that is checked.")
                   :key key :nearest nearest})]
     (or (some-> (unknown-key instance known "key") (refuse :instance))
@@ -357,6 +385,32 @@
   [instance]
   (when (map? instance)
     (when-let [r (unknown-key-refusal instance)]
+      (throw (ex-info (:message r) (dissoc r :status))))))
+
+(def ^:private vector-fields
+  [:matrix :capacities :margins :plan :prices :equalities :equality-prices])
+
+(defn- non-vector-field-refusal
+  "The :lp-certificate/shape-mismatch refusal for the first vector field of the
+  instance that is present but not sequential (a number, keyword, map or string), or
+  nil. Every count, mapv or concat over those fields comes after this check
+  (B-20261116-2: a scalar :capacities threw from count before it ran)."
+  [instance]
+  (some (fn [field]
+          (let [value (get instance field)]
+            (when-not (or (nil? value) (sequential? value))
+              {:status :rejected :error/category :lp-certificate/shape-mismatch :field field
+               :message (str (pr-str field) " must be a vector, not " (pr-str value) ".")
+               :actual value})))
+        vector-fields))
+
+(defn- refuse-non-vector-fields!
+  "Throws the non-vector-field refusal as an ex-info, for the public readers that
+  return data rather than a refusal (preflight, integer-scale and so integerize),
+  which threw a raw exception from count, mapv or concat (B-20261116-2)."
+  [instance]
+  (when (map? instance)
+    (when-let [r (non-vector-field-refusal instance)]
       (throw (ex-info (:message r) (dissoc r :status))))))
 
 ;; An EQUALITY row a . x = v is the pair a . x <= v and (-a) . x <= -v, and its
@@ -451,13 +505,18 @@
   instance is an LP instance (with or without its certificate); budget defaults to
   kernel/*reduction-budget*. Returns {:rows :columns :estimated-reductions :budget :verdict},
   :verdict being :fits (under the budget), :marginal (under fifty times it) or :over-budget.
-  Throws an ex-info with :error/category :lp-certificate/unknown-key for a misspelt key.
+  Throws an ex-info with :error/category :lp-certificate/unknown-key for a misspelt key, or
+  :lp-certificate/shape-mismatch (with :field) for a field such as :capacities that is not a
+  vector.
 
   Example:
     (lp/preflight {:matrix [[1 1] [1 0]] :capacities [4 3] :margins [2 -1] :plan [3 0] :prices [0 2]} 1000000)
     ;; => {:rows 2 :columns 2 :estimated-reductions 148 :budget 1000000 :verdict :fits}"
   ([instance] (preflight instance kernel/*reduction-budget*))
   ([instance budget]
+   ;; the unknown-key refusal first, as shape-problem orders them
+   (refuse-unknown-keys! instance)
+   (refuse-non-vector-fields! instance)
    (let [{:keys [capacities margins]} (standard-form instance)
          rows (count capacities) cols (count margins)
          estimate (+ base-cost (* cost-per-index (+ rows cols)))]
@@ -501,12 +560,15 @@
   preflight or integerization.
 
   Reads every number of the instance and its certificate: :matrix :capacities :margins :plan
-  :prices, each equality's :row and :value, and :equality-prices.
+  :prices, each equality's :row and :value, and :equality-prices. Throws an ex-info with
+  :error/category :lp-certificate/shape-mismatch (with :field) when one of those fields is not
+  a vector; the entries themselves are not checked here (shape-problem does that).
 
   Example:
     (lp/integer-scale {:matrix [[1/2 1/3]]})
     ;; => 6"
-  [{:keys [matrix capacities margins plan prices equalities equality-prices]}]
+  [{:keys [matrix capacities margins plan prices equalities equality-prices] :as instance}]
+  (refuse-non-vector-fields! instance)
   (let [scale
         (reduce (fn [acc value]
                   (let [d (denominator-of value)]
@@ -888,15 +950,28 @@
       (assoc :audit/environment-id environment-id
              :audit/schema-version schema-version)))
 
-(defn- construction-rejected [exception]
-  (let [data (ex-data exception)]
+(defn- construction-rejected
+  "The refusal for an exception thrown while the certificate's declarations were built and
+  checked. When it is milestone-support's add-spec refusal (data {:name :producer :result
+  <the kernel's or the elaborator's refusal>}), :message is the refusal's own reason, taken at
+  the level :kernel/category is taken from, not add-spec's generic \"Milestone declaration
+  rejected\" (B-20261110-2: lp-view printed it after every kernel refusal; an LP certificate is
+  not a milestone); otherwise it is the exception's message."
+  [exception]
+  (let [data (ex-data exception)
+        result (:result data)
+        ;; the useful category is usually the kernel's, nested inside the
+        ;; declaration rejection; dropping it makes every refusal look alike
+        inner (get-in result [:error :cause])
+        [category reason] (if (some? (get-in inner [:error :error/category]))
+                            [(get-in inner [:error :error/category]) (or (:message inner) (:message result))]
+                            [(get-in result [:error :error/category]) (:message result)])]
     {:status :rejected
      :error/category (:error/category data :lp-certificate/construction-failed)
-     :message (.getMessage exception)
-     ;; the useful category is usually the kernel's, nested inside the
-     ;; declaration rejection; dropping it makes every refusal look alike
-     :kernel/category (get-in data [:result :error :cause :error :error/category]
-                              (get-in data [:result :error :error/category]))
+     :message (if (and (map? result) (= :rejected (:status result)) (not (string/blank? reason)))
+                reason
+                (.getMessage exception))
+     :kernel/category category
      :data data}))
 
 ;; ---- refusing malformed data before anything else ---------------------------
@@ -973,18 +1048,14 @@
     (let [{:keys [matrix capacities margins sense equalities equality-prices]} instance
           ;; B-20261104-1: a misspelt key was ignored, changing the LP that was checked
           unknown (unknown-key-refusal instance)
-          vector-fields [:matrix :capacities :margins :plan :prices :equalities :equality-prices]
-          m (count capacities)
-          n (count margins)]
+          ;; B-20261116-2: counted only when sequential. (count 5) threw before the
+          ;; vector check below could refuse a scalar :capacities or :margins; that
+          ;; check runs before anything reads m or n.
+          m (if (sequential? capacities) (count capacities) 0)
+          n (if (sequential? margins) (count margins) 0)]
       (or
        unknown
-       (some (fn [field]
-               (let [value (get instance field)]
-                 (when-not (or (nil? value) (sequential? value))
-                   (refusal :lp-certificate/shape-mismatch field
-                            (str (pr-str field) " must be a vector, not " (pr-str value) ".")
-                            :actual value))))
-             vector-fields)
+       (non-vector-field-refusal instance)
        (when-not (contains? senses sense)
          (refusal :lp-certificate/unknown-sense :sense
                   (str ":sense must be :maximize or :minimize (or absent, meaning :maximize), not "

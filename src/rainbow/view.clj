@@ -17,11 +17,11 @@
   kernel/normalize. The page is static: its data is inline (it opens from disk), the graph
   libraries come from pinned CDN URLs with integrity hashes, or with --offline are inlined from
   the vendored copies (MIT, see scripts/view-vendor-LICENSES.txt)."
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
+  (:require [clojure.java.io :as io]
             [clojure.string :as string]
             [rainbow.canonical :as canonical]
             [rainbow.checkpoint :as checkpoint]
+            [rainbow.edn-text :as edn-text]
             [rainbow.environment :as environment]
             [rainbow.kernel :as kernel]
             [rainbow.persistence :as persistence]
@@ -169,7 +169,8 @@
         unpack (try (requiring-resolve 'rainbow.bundle.binary/unpack) (catch Exception _ nil))]
     (if (and unpack ((requiring-resolve 'rainbow.bundle.binary/binary?) data))
       (unpack data)
-      (edn/read-string {:default tagged-literal} (String. ^bytes data "UTF-8")))))
+      ;; B-20261110-1, B-20261109-1: a leading byte order mark is skipped and a second form refused
+      (edn-text/read-one {:default tagged-literal} (String. ^bytes data "UTF-8")))))
 
 (def ^:private bundle-schemas "The proof bundle schema versions explore replays." #{1 2 3})
 
@@ -187,8 +188,15 @@
     (when-not (string/ends-with? (str path) ".gz")
       (try (read-file path)
            (catch Exception e
-             (refuse! (str "not readable: " (reason e)) (str path)
-                      (str "Check that the file is complete (a copy cut short ends in the middle of a form). " source-check)))))))
+             (let [{:edn-text/keys [problem eof? line]} (ex-data e)]
+               (cond (= :more-than-one-form problem)
+                     (refuse! (.getMessage e) (str path) (str "Check the file: keep one bundle or checkpoint per file. " source-check))
+                     (and (= :unreadable problem) (not eof?))
+                     (refuse! (str "not readable on line " line ": " (reason e)) (str path)
+                              (str "Check the EDN on line " line ", where the reader stopped. " source-check))
+                     :else
+                     (refuse! (str "not readable: " (reason e)) (str path)
+                              (str "Check that the file is complete (a copy cut short ends in the middle of a form). " source-check)))))))))
 
 (defn- replay-bundle
   "The bundle's base (checkpoint and modules, to the recorded environment and names ids), then every
@@ -334,7 +342,7 @@
     :const (or ((:alias c) (second t)) (subs (str (second t)) 0 14))
     :app (let [[h args] (spine t) hs (show c h names) op (infix hs)
                lits (when (and (= [:const (:make c) []] h) (= 2 (count args))) (map #(nat-literal c %) args))]
-           (cond (and lits (every? some? lits)) (str (first lits) "/" (inc (second lits)))
+           (cond (and lits (every? some? lits)) (str (first lits) "/" (inc' (second lits)))
                  (and (= hs "equality/Eq") (= 3 (count args))) (str (show c (nth args 1) names) " = " (show c (nth args 2) names))
                  (and op (= 2 (count args))) (str "(" (show c (first args) names) " " op " " (show c (second args) names) ")")
                  :else (str "(" hs " " (string/join " " (map #(show c % names) args)) ")")))
@@ -417,7 +425,7 @@
       (if-let [n (nat-literal c v)]
         {:nat n}
         (let [[h args] (spine v) [n d] (map #(nat-literal c %) (drop 2 args))]
-          (when (and (= [:const (:pair c) []] h) (= 4 (count args)) n d) {:q {:n n :d (inc d)}}))))))
+          (when (and (= [:const (:pair c) []] h) (= 4 (count args)) n d) {:q {:n n :d (inc' d)}}))))))
 
 (defn- examples [c d]
   (when-let [{:keys [binders rel lhs rhs]} (equation c (:rainbow/type d))]
@@ -552,10 +560,17 @@
     (let [what (str "--" (name flag) " " path) f (io/file path)]
       (when-not (.isFile f)
         (refuse! (if (.exists f) "is a directory, not a file" "no such file") what (str "Check the path of the --" (name flag) " file.")))
-      (try (edn/read-string {:default tagged-literal} (slurp f))
+      (try (edn-text/read-one {:default tagged-literal} (slurp f))
            (catch Exception e
-             (refuse! (str "not readable EDN: " (reason e)) what
-                      (str "Check that the --" (name flag) " file is complete EDN, with every bracket closed.")))))))
+             (let [{:edn-text/keys [problem eof? line]} (ex-data e)]
+               (cond (= :more-than-one-form problem)
+                     (refuse! (.getMessage e) what (str "Check that the --" (name flag) " file holds one EDN value."))
+                     (and (= :unreadable problem) (not eof?))
+                     (refuse! (str "not readable EDN on line " line ": " (reason e)) what
+                              (str "Check the EDN on line " line " of the --" (name flag) " file, where the reader stopped."))
+                     :else
+                     (refuse! (str "not readable EDN: " (reason e)) what
+                              (str "Check that the --" (name flag) " file is complete EDN, with every bracket closed.")))))))))
 
 (defn explore!
   "Loads `path` (checkpoint or bundle) and writes the Proof Explorer to out-dir. Returns the data.

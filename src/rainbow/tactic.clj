@@ -58,10 +58,13 @@
 (defn intro
   "Tactic: introduce the outermost Pi binder of the focused goal's target as a local named NAME
   (default: h followed by the state's :proof/next-id, e.g. h1). A target that is not syntactically
-  a Pi is normalized first. Returns a function of a proof state; that function returns
+  a Pi is normalized first; when its normal form is over the kernel's budget, its whnf is used
+  (proof/normal-or-whnf). Returns a function of a proof state; that function returns
   {:status :progress :state ... :goals [new-goal ...] :event {:event/tactic :intro :event/name name}}
   (the new goal \"g-N\" has the binder's body as target and the local prepended to its context),
-  or a failure with :tactic/target-not-pi (detail {:target original-target}) or :tactic/no-goal.
+  or a failure with :tactic/target-not-pi (detail {:target original-target}),
+  :tactic/normalization-failed (detail {:role :target :term original-target}: neither form is
+  available) or :tactic/no-goal.
 
   Example (state: a fresh proof/start state whose target is a Pi, goal \"g-0\"):
     (tactic/run state (tactic/intro 'A))
@@ -75,11 +78,17 @@
         (let [raw-target (:goal/target goal)
               target (if (= :pi (first raw-target))
                        raw-target
-                       (proof/normal (:proof/environment state) raw-target))]
-          (if-not (= :pi (first target))
+                       (proof/normal-or-whnf (:proof/environment state) raw-target))]
+          (cond
+            (nil? target)
+            (proof/fail-result state :intro :tactic/normalization-failed
+                               {:role :target :term raw-target})
+
+            (not= :pi (first target))
             (proof/fail-result state :intro :tactic/target-not-pi
                                {:target (:goal/target goal)})
-            (introduce state goal target name nil))))))))
+
+            :else (introduce state goal target name nil))))))))
 
 (defn intro-from
   "Introduces a binder from a supplied Pi view of the focused target.
@@ -274,7 +283,7 @@
               (if (= node needle)
                 [replacement 1]
                 (case (first node)
-                  (:sort :bound :const) [node 0]
+                  (:sort :bound :const :nat) [node 0]
                   :app (let [[function function-count] (walk (second node) depth)
                              [argument argument-count] (walk (nth node 2) depth)]
                          [[:app function argument] (+ function-count argument-count)])
@@ -301,7 +310,9 @@
   of a proof state; that function returns {:status :progress ...} with one new goal (the rewritten
   target; event keys :event/equality :event/direction :event/occurrences), or a failure with
   :tactic/invalid-rewrite-direction, :tactic/not-equality-proof, :tactic/no-rewrite-occurrence
-  (detail carries :other-direction-occurs?), :tactic/motive-construction-failed or :tactic/no-goal.
+  (detail carries :other-direction-occurs?), :tactic/normalization-failed (detail {:role
+  :carrier|:left|:right|:target :term t}: that term's normal form, which rewrite matches on, is over
+  the kernel's budget), :tactic/motive-construction-failed or :tactic/no-goal.
 
   Example (state: equality/substitution after six intros, h : Eq A x y at [:bound 2]):
     (tactic/run state (tactic/rewrite [:bound 2]))
@@ -319,7 +330,9 @@
                                                equality-proof (:proof/universes state))
               [head arguments] (when (= :checked (:status inferred))
                                  (equality-view environment (:goal/context goal) (:proof/universes state)
-                                                (:type inferred) equality-id))]
+                                                (:type inferred) equality-id))
+              ;; carrier, left and right in normal form, once the term is known to prove an equation
+              normals (delay (mapv #(proof/normal environment %) arguments))]
           (cond
             (not (contains? #{:forward :backward} direction))
             (proof/fail-result state :rewrite :tactic/invalid-rewrite-direction
@@ -331,11 +344,13 @@
             (proof/fail-result state :rewrite :tactic/not-equality-proof
                                {:term equality-proof :inferred inferred})
 
+            (some nil? @normals)
+            (let [index (first (keep-indexed (fn [index value] (when (nil? value) index)) @normals))]
+              (proof/fail-result state :rewrite :tactic/normalization-failed
+                                 {:role (nth [:carrier :left :right] index) :term (nth arguments index)}))
+
             :else
-            (let [[carrier left right]
-                  (mapv (fn [argument]
-                          (proof/normal environment argument))
-                        arguments)
+            (let [[carrier left right] @normals
                   backward? (= :backward direction)
                   evidence (if backward?
                              (-> [:const symmetric-id (nth head 2)]
@@ -348,27 +363,31 @@
                   to (if backward? right left)
                   initial-target (beta-head (:goal/target goal))
                   [initial-rewrite initial-count] (replace-subterm initial-target from to)
-                  normalized-target
-                  (when (zero? initial-count)
-                    (let [[target-head target-arguments] (application-spine initial-target)]
-                      (when (and (= :const (first target-head))
-                                 (= equality-id (second target-head))
-                                 (= 3 (count target-arguments)))
-                        (apply-arguments
-                         target-head
-                         (mapv (fn [argument]
-                                 (proof/normal environment argument))
-                               target-arguments)))))
+                  [target-head target-arguments] (application-spine initial-target)
+                  target-normals
+                  (when (and (zero? initial-count)
+                             (= :const (first target-head))
+                             (= equality-id (second target-head))
+                             (= 3 (count target-arguments)))
+                    (mapv #(proof/normal environment %) target-arguments))
+                  ;; a target side over the budget: its normal form cannot be searched
+                  target-stuck (some (fn [[argument value]] (when (nil? value) argument))
+                                     (map vector target-arguments target-normals))
+                  normalized-target (when (and target-normals (not target-stuck))
+                                      (apply-arguments target-head target-normals))
                   working-target (or normalized-target initial-target)
                   [new-target occurrence-count]
                   (if (pos? initial-count)
                     [initial-rewrite initial-count]
                     (replace-subterm working-target from to))]
               (if (zero? occurrence-count)
-                (proof/fail-result state :rewrite :tactic/no-rewrite-occurrence
-                                   {:direction direction :from from :target working-target
-                                    :other-direction-occurs?
-                                    (pos? (second (replace-subterm working-target to from)))})
+                (if target-stuck
+                  (proof/fail-result state :rewrite :tactic/normalization-failed
+                                     {:role :target :term target-stuck})
+                  (proof/fail-result state :rewrite :tactic/no-rewrite-occurrence
+                                     {:direction direction :from from :target working-target
+                                      :other-direction-occurs?
+                                      (pos? (second (replace-subterm working-target to from)))}))
                 (let [id (proof/fresh-goal-id state)
                       shifted-target (term/shift working-target 1)
                       [motive-body motive-count]
@@ -405,9 +424,15 @@
       {:status :ok :domains domains :result current}
       (let [head (if (= :pi (first current))
                    current
-                   (proof/normal environment current))]
-        (if-not (= :pi (first head))
+                   (proof/normal-or-whnf environment current))]
+        (cond
+          (nil? head)
+          {:status :normalization-failed :type current :domains domains}
+
+          (not= :pi (first head))
           {:status :rejected :type current :domains domains}
+
+          :else
           (let [body (nth head 2)
                 shifted (try
                           (term/shift body -1)
@@ -422,7 +447,8 @@
   function of a proof state; that function returns {:status :progress ...} with one new goal per
   constructor (paths (conj path index)), event {:event/tactic :induction :event/expression ...
   :event/cases n}, or a failure with :tactic/cannot-infer-induction-expression, :tactic/not-inductive,
-  :tactic/goal-not-a-type, :tactic/cannot-build-induction-cases or :tactic/no-goal.
+  :tactic/goal-not-a-type, :tactic/cannot-build-induction-cases, :tactic/normalization-failed
+  (detail {:role :goal-sort|:recursor-type :term t}) or :tactic/no-goal.
 
   Example (state: Pi (n : Nat), Eq Nat n n after intro 'n):
     (tactic/run state (tactic/induction [:bound 0]))
@@ -446,7 +472,7 @@
              goal-type-result (proof/infer-in-context environment context
                                                        (:goal/target goal) universes)
              goal-sort (when (= :checked (:status goal-type-result))
-                         (proof/normal environment (:type goal-type-result)))]
+                         (proof/normal-or-whnf environment (:type goal-type-result)))]
          (cond
            (not= :checked (:status expression-type-result))
            (proof/fail-result state :induction :tactic/cannot-infer-induction-expression
@@ -455,6 +481,10 @@
            (not= :inductive (:rainbow/kind inductive))
            (proof/fail-result state :induction :tactic/not-inductive
                               {:expression expression :type expression-type})
+
+           (and (= :checked (:status goal-type-result)) (nil? goal-sort))
+           (proof/fail-result state :induction :tactic/normalization-failed
+                              {:role :goal-sort :term (:type goal-type-result)})
 
            (not= :sort (first goal-sort))
            (proof/fail-result state :induction :tactic/goal-not-a-type
@@ -474,9 +504,16 @@
                           (peel-independent-domains environment
                                                     (:type prefix-type-result)
                                                     constructor-count))]
-             (if-not (= :ok (:status peeled))
+             (cond
+               (= :normalization-failed (:status peeled))
+               (proof/fail-result state :induction :tactic/normalization-failed
+                                  {:role :recursor-type :term (:type peeled)})
+
+               (not= :ok (:status peeled))
                (proof/fail-result state :induction :tactic/cannot-build-induction-cases
                                   {:prefix prefix :cause (or peeled prefix-type-result)})
+
+               :else
                (let [start (:proof/next-id state)
                      ids (mapv #(str "g-" %)
                                (range start (+ start constructor-count)))
@@ -498,8 +535,11 @@
          domains []]
     (if (proof/convertible? environment current target)
       {:status :independent :domains domains :result current}
-      (let [normalized (proof/normal environment current)]
+      (let [normalized (proof/normal-or-whnf environment current)]
         (cond
+          (nil? normalized)
+          {:status :normalization-failed :domains domains :result current}
+
           (proof/convertible? environment normalized target)
           {:status :independent :domains domains :result normalized}
 
@@ -569,7 +609,9 @@
   Takes the lemma term and an optional {:independent-only? bool}. Returns a function of a proof
   state; that function returns {:status :progress ...} (or :proved when no premise is left) with
   one new goal per premise, \"g-N\" ids in premise order, or a failure with :tactic/cannot-infer,
-  :tactic/conclusion-mismatch, :tactic/dependent-apply-unsupported or :tactic/no-goal.
+  :tactic/conclusion-mismatch, :tactic/dependent-apply-unsupported, :tactic/normalization-failed
+  (detail {:role :lemma-type :term t}: neither the normal form nor the whnf of the lemma's type
+  t is available) or :tactic/no-goal.
 
   Example (state: (A -> B -> C) -> A -> B -> C after six intros, f at [:bound 2]; the result has goals A and B):
     (tactic/run state (tactic/apply [:bound 2]))
@@ -602,6 +644,10 @@
                                     [(:domains dependent) (:result dependent)]
                                     [(map first domains) result])]
              (cond
+               (= :normalization-failed status)
+               (proof/fail-result state :apply :tactic/normalization-failed
+                                  {:role :lemma-type :term result})
+
                (and (= :dependent status) (nil? dependent))
                (proof/fail-result state :apply :tactic/dependent-apply-unsupported
                                   {:type (:type inferred)})
@@ -701,6 +747,8 @@
    :tactic/cannot-build-induction-cases "the induction cases could not be built from the recursor"
    :tactic/cannot-infer "the kernel could not infer the type of the term"
    :tactic/conclusion-mismatch "the lemma's conclusion does not match the goal"
+   :tactic/normalization-failed (str "the normal form of the term in :failure/detail :term is over the kernel's budget"
+                                     " (reduction steps, or 1,000,000 unary numeral nodes), so its shape could not be read")
    :tactic/dependent-apply-unsupported "the lemma's dependent arguments could not be instantiated from the goal"
    :tactic/refine-hole-index "the template names a subgoal index that has no target"
    :tactic/no-choice-succeeded "every alternative failed (their failures are in :failure/detail :failures)"
@@ -728,6 +776,21 @@
       (string/join "\n" (cons text (for [[sign meaning] legend] (str "  -- " sign "  " meaning)))))
     (catch Throwable _ nil)))
 
+(defn- call-forms
+  "How to call the public function NAME of this namespace (its var V), from its arglists:
+  \"(tactic/intro) or (tactic/intro name)\"."
+  [name v]
+  (->> (:arglists (meta v))
+       (map (fn [arguments]
+              (let [shown (loop [remaining (seq arguments) shown []]
+                            (if-let [argument (first remaining)]
+                              (if (= '& argument)
+                                (recur (nnext remaining) (conj shown (str (second remaining) " ...")))
+                                (recur (next remaining) (conj shown (if (symbol? argument) (str argument) "options"))))
+                              shown))]
+                (str "(tactic/" name (when (seq shown) (str " " (string/join " " shown))) ")"))))
+       (string/join " or ")))
+
 (defn failure-message
   "One readable account of a tactic failure: what failed, why, and the focused goal of the
   failure's state named by alias (not by de Bruijn indices and content hashes).
@@ -738,7 +801,9 @@
   then, when STATE has a focused goal, \"Goal <id>:\" (or \"Goal <id> (its n hypotheses are the first
   binders):\") and the goal printed by rainbow.render with its legend lines. For
   :tactic/not-a-tactic it names the value given and, for a keyword or symbol naming a public
-  constructor, says to call it; for a nil STATE it says the proof state is nil.
+  constructor or for a constructor passed without calling it (detail :constructor), says how to
+  call it; for a function that returned a function (detail :returned) it says so; for a nil
+  STATE it says the proof state is nil.
 
   Example (state: a fresh proof/start state for equality/substitution, as in
   tactic_failure_message_test; reflexivity fails on it):
@@ -746,14 +811,19 @@
     ;; => \"reflexivity failed (:tactic/target-not-equality): the goal is not an equation equality/Eq A x y.\nGoal g-0:\n...\""
   [state {:failure/keys [category tactic detail]}]
   (let [value (:value detail)
-        constructor (when (or (keyword? value) (symbol? value))
-                      (get (ns-publics 'rainbow.tactic) (symbol (name value))))
+        uncalled (:constructor detail)
+        constructor-name (or uncalled (when (or (keyword? value) (symbol? value)) (symbol (name value))))
+        constructor (when constructor-name (get (ns-publics 'rainbow.tactic) constructor-name))
         reason (cond
                  (= :tactic/not-a-tactic category)
-                 (str "tactic/run was given " (pr-str value)
-                      (when (some? value) (str " (a " (.getName ^Class (class value)) ")"))
+                 (str "tactic/run was given "
+                      (cond uncalled (str "tactic/" uncalled ", a constructor that was not called")
+                            (:returned detail) (str "a function that returned a function (a " (:returned detail)
+                                                    "), not a result map")
+                            :else (str (pr-str value)
+                                       (when (some? value) (str " (a " (.getName ^Class (class value)) ")"))))
                       ", not a tactic; " (failure-reasons category)
-                      (when constructor (str "; call (tactic/" (name value) ")")))
+                      (when constructor (str "; call " (call-forms constructor-name constructor))))
 
                  (and (= :tactic/no-goal category) (nil? state))
                  "the proof state is nil; pass the :state of a proof/start or tactic/run result"
@@ -776,24 +846,42 @@
                   ":\n")
                 (or (goal-text state goal) "  (the goal could not be rendered)"))))))
 
+(def ^:private public-functions
+  "Each public function of this namespace (the tactic constructors and their helpers), mapped to
+  its name. Given to run as a tactic, such a value is a constructor that was not called:
+  tactic/reflexivity instead of (tactic/reflexivity). Built on first use, once the namespace is loaded."
+  (delay (into {} (keep (fn [[name v]] (when (and (:arglists (meta v)) (fn? @v)) [@v name])))
+               (ns-publics 'rainbow.tactic))))
+
 (defn run*
   "Runs `tactic` on `state` and returns its result as data, without :failure/message. A value
-  that is not a function is refused with :tactic/not-a-tactic. For loops that count failures
-  rather than read them (the search); everyone else calls `run`.
+  that is not a function, or a public function of rainbow.tactic itself (a constructor passed
+  without calling it, such as tactic/reflexivity), is refused with :tactic/not-a-tactic, and so is
+  a function that returns a function instead of a result. For loops that count failures rather
+  than read them (the search); everyone else calls `run`.
 
   Returns the tactic's result map ({:status :progress|:proved|:failure|:no-progress ...}) or, when
   TACTIC is not a function (fn?), {:status :failure :state state :failure {:failure/category
   :tactic/not-a-tactic :failure/tactic :run :failure/detail {:value tactic :class <its class name,
-  or nil>}}}. The combinators (then, choice, repeat, focus, all-goals) run their tactics through it.
+  or nil>}}}; the detail also has :constructor (the constructor's name, e.g. reflexivity) for an
+  uncalled constructor, or :returned (the returned function's class name). The combinators (then,
+  choice, repeat, focus, all-goals) run their tactics through it.
 
   Example (state: any proof state):
     (:failure (tactic/run* state :intro))
     ;; => {:failure/category :tactic/not-a-tactic :failure/tactic :run :failure/detail {:value :intro :class \"clojure.lang.Keyword\"}}"
   [state tactic]
-  (if (fn? tactic)
-    (tactic state)
-    (proof/fail-result state :run :tactic/not-a-tactic
-                       {:value tactic :class (when (some? tactic) (.getName ^Class (class tactic)))})))
+  (let [refuse (fn [detail]
+                 (proof/fail-result state :run :tactic/not-a-tactic
+                                    (merge {:value tactic :class (when (some? tactic) (.getName ^Class (class tactic)))}
+                                           detail)))]
+    (cond
+      (not (fn? tactic)) (refuse {})
+      (contains? @public-functions tactic) (refuse {:constructor (get @public-functions tactic)})
+      :else (let [result (tactic state)]
+              (if (fn? result)
+                (refuse {:returned (.getName ^Class (class result))})
+                result)))))
 
 (defn run
   "Runs `tactic`, a function of a proof state such as (intro) or (exact term), on `state`. A

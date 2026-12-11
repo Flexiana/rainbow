@@ -64,6 +64,38 @@
         (is (= :tactic/not-a-tactic (get-in result [:failure :failure/category])))
         (is (string/includes? (get-in result [:failure :failure/message]) "Goal g-1"))))))
 
+(deftest run-refuses-an-uncalled-tactic-constructor
+  ;; B-20261126-ux-3: a constructor passed without calling it (tactic/reflexivity, not
+  ;; (tactic/reflexivity)) passed the fn? guard and was called with the state: reflexivity and
+  ;; assumption threw a raw ArityException, and intro (whose one-argument arity is the name)
+  ;; returned a bare function with no :status.
+  (let [state (substitution-state)]
+    (doseq [[constructor call] [[tactic/reflexivity "(tactic/reflexivity)"]
+                                [tactic/assumption "(tactic/assumption)"]
+                                [tactic/intro "(tactic/intro)"]
+                                [tactic/exact "(tactic/exact expression)"]]]
+      (let [result (try (tactic/run state constructor)
+                        (catch Throwable error {:threw (str (class error) ": " (.getMessage error))}))
+            message (str (get-in result [:failure :failure/message]))]
+        (is (= :failure (:status result)) (pr-str (if (map? result) (dissoc result :state) result)))
+        (is (= :tactic/not-a-tactic (get-in result [:failure :failure/category])) call)
+        (is (= :run (get-in result [:failure :failure/tactic])) call)
+        (is (= state (:state result)) "the state is returned unchanged")
+        (is (string/includes? message (str "call " call)) message)
+        (is (string/includes? message "not called") message)
+        (is (not (string/includes? message "#object")) "the constructor is named, not printed as an object")))
+    (testing "inside a combinator and through run*"
+      (is (= :tactic/not-a-tactic
+             (get-in (tactic/run state (tactic/then (tactic/intro) tactic/intro)) [:failure :failure/category])))
+      (is (= :tactic/not-a-tactic (get-in (tactic/run* state tactic/reflexivity) [:failure :failure/category]))))
+    (testing "a function that returns a function instead of a result"
+      (let [result (tactic/run state (fn [_] (fn [_] nil)))]
+        (is (= :tactic/not-a-tactic (get-in result [:failure :failure/category])))
+        (is (= state (:state result)))
+        (is (string/includes? (str (get-in result [:failure :failure/message])) "returned a function"))))
+    (testing "a hand-written tactic, a function of a proof state, still runs"
+      (is (= :progress (:status (tactic/run state (fn [s] (tactic/run* s (tactic/intro 'A))))))))))
+
 (deftest run-on-a-nil-state-says-so
   (let [failure (:failure (tactic/run nil (tactic/intro)))]
     (is (= :tactic/no-goal (:failure/category failure)) "the category existing callers read is unchanged")

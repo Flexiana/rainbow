@@ -10,11 +10,32 @@
             [rainbow.kernel :as kernel]
             [rainbow.term :as term]))
 
+(defn- refusal-aliases
+  "{content id -> alias} for every constant a refusal result mentions that has an alias in
+  checked-environment, the environment the spec was checked in (B-20261110-4). A report that names
+  the refusal's expected and actual types (lein verify's FAIL line) has only the environment the module
+  was installed into, which lacks the declarations the module itself added before this spec; this map
+  names those too. Only the constants of the refusal are kept, so the ex-data stays small when it is
+  printed.
+
+  Example:
+    ;; env holds fixture/A, whose id is \"sha256:d79b...\"
+    (refusal-aliases env {:status :rejected :error {:expected [:const \"sha256:d79b...\" []]}})
+    ;; => {\"sha256:d79b...\" fixture/A}"
+  [checked-environment result]
+  (into {} (for [x (tree-seq coll? seq result)
+                 :when (and (vector? x) (= :const (first x)) (string? (second x)))
+                 :let [alias (some-> (environment/declaration checked-environment (second x))
+                                     :rainbow/aliases sort first)]
+                 :when alias]
+             [(second x) alias])))
+
 (defn- elaborate! [checked-environment expression]
   (let [result (elaborate/core-expression checked-environment expression)]
     (when-not (= :elaborated (:status result))
       (throw (ex-info "Milestone expression failed elaboration"
-                      {:expression expression :result result})))
+                      {:expression expression :result result
+                       :aliases (refusal-aliases checked-environment result)})))
     (:term result)))
 
 (defn add-spec
@@ -25,8 +46,11 @@
   spec is a map {:name alias :type surface :value surface :universes [...] :kind :definition?};
   producer is a provenance tag (usually a keyword) recorded on the declaration. Returns the
   extended environment. Throws ex-info \"Milestone expression failed elaboration\" (data
-  :expression, :result) when the type or value does not elaborate, and \"Milestone declaration
-  rejected\" (data :name, :producer, :result) when the kernel does not accept the declaration.
+  :expression, :result, :aliases) when the type or value does not elaborate, and \"Milestone
+  declaration rejected\" (data :name, :producer, :result, :aliases) when the kernel does not accept
+  the declaration. :aliases maps the content id of each constant the refusal mentions to its alias
+  in the environment the spec was checked in (B-20261110-4), which holds the declarations the module
+  added before this spec.
 
   Example:
     ;; bool is (function/const* 'data/Bool []), env holds data/Bool
@@ -53,7 +77,8 @@
                  :rainbow/schema-version 1})]
     (when-not (= :accepted (:status result))
       (throw (ex-info "Milestone declaration rejected"
-                      {:name (:name spec) :producer producer :result result})))
+                      {:name (:name spec) :producer producer :result result
+                       :aliases (refusal-aliases checked-environment result)})))
     (:environment result)))
 
 (defn extend-with

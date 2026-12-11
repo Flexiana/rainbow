@@ -2,9 +2,9 @@
   "Kernel-replayable checkpoints of a checked environment: read, write, replay and cached load.
 
   `replay-checkpoint` re-checks every declaration with the kernel. `load-checkpoint` replays a file the
-  first time it is loaded in a JVM; a successful replay is then cached by path and the file's last-modified
-  time, so a later load of the same unchanged file returns the cached result without the kernel, and a store
-  entry changed in between is not seen. Rejections are not cached.
+  first time it is loaded in a JVM; a successful replay is then cached by path and the SHA-256 of the file's
+  bytes, so a later load of the same bytes returns the cached result without the kernel, and a store entry
+  changed in between is not seen. Changed bytes are always replayed. Rejections are not cached.
 
   Replay refuses a declaration the kernel rejects and a checkpoint id or environment id that differs from
   the one recorded in the file. Those ids are not tamper evidence: anyone can recompute them, so an edit that
@@ -18,7 +18,9 @@
             [rainbow.environment :as environment]
             [rainbow.foreign.mathlib :as mathlib]
             [rainbow.persistence :as persistence])
-  (:import (java.io PushbackReader)
+  (:import (java.io PushbackReader ByteArrayInputStream ByteArrayOutputStream)
+           (java.math BigInteger)
+           (java.security MessageDigest)
            (java.util.zip GZIPInputStream GZIPOutputStream)))
 
 (def checkpoint-path "artifacts/day54/checkpoint.edn.gz")
@@ -85,12 +87,23 @@
           {:status :rejected :error/category :day54/environment-rejected
            :cause replay})))))
 
-(defn- read-value [path]
-  (if (.endsWith (str path) ".gz")
-    (with-open [input (GZIPInputStream. (io/input-stream path))
-                reader (PushbackReader. (io/reader input))]
-      (store/expand (edn/read reader)))
-    (store/expand (edn/read-string (slurp path)))))
+(defn- read-bytes [path]
+  (with-open [input (io/input-stream path)
+              output (ByteArrayOutputStream.)]
+    (io/copy input output)
+    (.toByteArray output)))
+
+(defn- content-key [path content]
+  [(str path) (format "%064x" (BigInteger. 1 (.digest (MessageDigest/getInstance "SHA-256")
+                                                     ^bytes content)))])
+
+(defn- read-value
+  ([path] (read-value path (read-bytes path)))
+  ([path content]
+   (with-open [raw (ByteArrayInputStream. content)
+               input (if (.endsWith (str path) ".gz") (GZIPInputStream. raw) raw)
+               reader (PushbackReader. (io/reader input))]
+     (store/expand (edn/read {:eof nil} reader)))))
 
 (defn- write-value! [path value]
   (let [file (io/file (str path))
@@ -143,8 +156,9 @@
   :error/category ...}; a file that cannot be read or parsed gives {:status :rejected
   :error/category c :message text} with c named checkpoint-read-failed.
 
-  Within one JVM a successful replay is cached by path and the file's last-modified time, so a
-  rewritten file is replayed again; rejections are not cached. Loading checks what
+  Within one JVM a successful replay is cached by path and SHA-256 of the file bytes. Each load
+  reads the bytes afresh; a cache miss parses that same snapshot, including gzip decoding.
+  Changed content is replayed even when timestamps are preserved; rejections are not cached. Loading checks what
   replay-checkpoint checks, no more: an edit that changes what names refer to and keeps every
   declaration well typed replays (CHANGELOG 1.4.4, A1).
 
@@ -152,18 +166,17 @@
     (checkpoint/load-checkpoint \"artifacts/day54/checkpoint.edn.gz\")
     ;; expected => {:status :replayed :checkpoint/id \"sha256:...\" :environment ... ...}"
   [path]
-  (let [key [(str path)
-             (try (.lastModified (io/file (str path))) (catch Throwable _ 0))]]
-    (or (get @replay-cache key)
-        (let [result
-              (try
-                (replay-checkpoint (read-value path))
-                (catch Throwable throwable
-                  {:status :rejected
-                   :error/category :day54/checkpoint-read-failed
-                   :message (.getMessage throwable)}))]
-          ;; A rejection can be transient (I/O or a smaller reduction budget).
-          ;; Only completed successful replays are reusable.
-          (when (= :replayed (:status result))
-            (swap! replay-cache assoc key result))
-          result))))
+  (try
+    (let [content (read-bytes path)
+          key (content-key path content)]
+      (or (get @replay-cache key)
+          (let [result (replay-checkpoint (read-value path content))]
+            ;; A rejection can be transient (I/O or a smaller reduction budget).
+            ;; Only completed successful replays are reusable.
+            (when (= :replayed (:status result))
+              (swap! replay-cache assoc key result))
+            result)))
+    (catch Throwable throwable
+      {:status :rejected
+       :error/category :day54/checkpoint-read-failed
+       :message (.getMessage throwable)})))

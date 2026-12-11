@@ -2,6 +2,7 @@
   "REPL-first operations over the same immutable proof functions used by search."
   (:refer-clojure :exclude [type])
   (:require [clojure.set :as set]
+            [clojure.string :as string]
             [rainbow.elaborate :as elaborate]
             [rainbow.kernel :as kernel]
             [rainbow.proof :as proof]
@@ -58,34 +59,91 @@
   [state] (:goal/context (proof/current-goal state)))
 (defn proof-state
   "The proof state inside a result map (its :state), or RESULT-OR-STATE itself when it is
-  already a state. Use it to chain tactic or search results.
+  already a state. Use it to chain tactic or search results. A result without a state, such as
+  repl/goal's {:status :rejected ...}, is returned as it is: repl/try! and repl/search! refuse it
+  with :repl/not-a-proof-state and pass its cause on.
 
   Example:
     (= (:state result) (repl/proof-state result))
     ;; => true"
   [result-or-state] (or (:state result-or-state) result-or-state))
+
+(defn- proof-state-value? [value]
+  (and (map? value) (= :proof-state (:rainbow/kind value))))
+
+(defn- not-a-proof-state
+  "The refusal of OPERATION (repl/try! or repl/search!) for VALUE, which is not a proof state:
+  {:status :rejected :error {:error/category :repl/not-a-proof-state :operation ... :given ...
+  :cause <VALUE's :error, for a rejection>} :message ...}."
+  [operation value]
+  (let [given (if (nil? value)
+                "nil"
+                (let [text (binding [*print-length* 6 *print-level* 2] (pr-str value))
+                      text (if (> (count text) 80) (str (subs text 0 80) "...") text)]
+                  (if (map? value) text (str text " (a " (.getName ^Class (class value)) ")"))))
+        rejection? (and (map? value) (= :rejected (:status value)) (map? (:error value)))
+        category (get-in value [:error :error/category])
+        cause-message (when rejection?
+                        (or (:message value)
+                            (get-in value [:error :cause :message])
+                            (get-in value [:error :message])))
+        message
+        (cond
+          rejection?
+          (str operation " was given a rejection " (pr-str category) ", not a proof state"
+               (when cause-message (str ": " cause-message))
+               (if (= :proof/invalid-target category)
+                 (str ". repl/goal refused the target, so there is no goal to work on. repl/goal takes a core"
+                      " term that is a type: elaborate surface data such as [:forall ...] with"
+                      " elaborate/core-expression (or start with repl/surface-goal)")
+                 ". Fix what the rejection names, then start again from (repl/proof-state (repl/goal env target))"))
+
+          (and (map? value) (contains? value :status))
+          (str operation " was given a result map {:status " (pr-str (:status value)) " ...}, not a proof state;"
+               " pass its state: (repl/proof-state result)")
+
+          :else
+          (str operation " was given " given ", not a proof state; pass a state such as"
+               " (repl/proof-state (repl/goal env target)) or (repl/proof-state (repl/try! state tactic))"))]
+    {:status :rejected
+     :error (cond-> {:error/category :repl/not-a-proof-state :operation (symbol operation) :given given}
+              rejection? (assoc :cause (:error value)))
+     :message message}))
+
 (defn try!
   "Runs one TACTIC (a tactic/... value) on the proof STATE; the same as tactic/run. STATE is
   never changed. Returns {:status :progress :state ...}, {:status :proved :proof ...} or
-  {:status :failure :state state :failure ...}. In the example, state is the fresh state for
+  {:status :failure :state state :failure ...}. A STATE that is not a proof state (nil, a result
+  map, repl/goal's rejection) is refused, without running the tactic, with {:status :rejected
+  :error {:error/category :repl/not-a-proof-state ...} :message ...}; for a rejection the message
+  passes its cause on. In the example, state is the fresh state for
   [:forall [['A 'Prop]] [:-> 'A 'A]].
 
   Example:
     (:status (repl/try! state (tactic/intro 'A)))
     ;; => :progress"
-  [state tactic] (tactic/run state tactic))
+  [state tactic]
+  (if (proof-state-value? state)
+    (tactic/run state tactic)
+    (not-a-proof-state "repl/try!" state)))
+
 (defn search!
   "Runs proof search (search/prove) from STATE. BUDGET is a map merged over the default budget
   (:states 1000, :depth 32, :wall-ms 10000, ...); {} keeps the defaults. Returns a kernel-checked
   {:status :proved :proof ... :attempts ... :telemetry ...}, or {:status :blocked :reason ...
   :remaining [...] :dominant-failures [...] :attempts [...] :telemetry ...} when it stops without
-  a proof. In the example, state is the fresh state for the unprovable
+  a proof. A STATE that is not a proof state is refused, without searching, as by repl/try!:
+  {:status :rejected :error {:error/category :repl/not-a-proof-state ...} :message ...}. In the
+  example, state is the fresh state for the unprovable
   [:forall [['A 'Prop] ['B 'Prop]] [:-> 'A 'B]].
 
   Example:
     (:status (repl/search! state {}))
     ;; => :blocked"
-  [state budget] (search/prove state budget))
+  [state budget]
+  (if (proof-state-value? state)
+    (search/prove state budget)
+    (not-a-proof-state "repl/search!" state)))
 (defn why
   "Why a tactic failed: the :failure map of RESULT, {:failure/category ... :failure/tactic ...
   :failure/detail ... :failure/message ...} (the message, added by tactic/run, names the focused
@@ -125,6 +183,15 @@
   {:only-left (set/difference (:proof/attempted left) (:proof/attempted right))
    :only-right (set/difference (:proof/attempted right) (:proof/attempted left))})
 
+(def ^:private step-forms
+  "The program steps run-program knows, in the order its docstring lists them."
+  ["[:intro name]" "[:exact term]" "[:apply term]" "[:assumption]" "[:refine term types]"
+   "[:rewrite equation options?]" "[:simplify lemmas? options?]" "[:calc steps]" "[:induction target]"
+   "[:search budget?]"])
+
+(def ^:private step-heads
+  #{:intro :exact :apply :assumption :refine :rewrite :simplify :calc :induction :search})
+
 (defn- compile-step [step]
   (case (first step)
     :intro (tactic/intro (second step))
@@ -135,9 +202,18 @@
     :rewrite (tactic/rewrite (second step) (or (nth step 2 nil) {}))
     :simplify (tactic/simplify (or (second step) []) (or (nth step 2 nil) {}))
     :calc (tactic/calc (second step))
-    :induction (tactic/induction (second step))
-    (throw (ex-info "Unsupported tactic program step"
-                    {:error/category :repl/unsupported-step :step step}))))
+    :induction (tactic/induction (second step))))
+
+(defn- unsupported-step
+  "The rejection for STEP, the INDEX-th step of a program, which is not a known step."
+  [step index]
+  {:status :rejected
+   :error {:error/category :repl/unsupported-step :step step :index index}
+   :message (str "Program step " index " is " (pr-str step) ", which is not a tactic program step. "
+                 (if (and (sequential? step) (keyword? (first step)))
+                   (str "There is no " (pr-str (first step)) " step. ")
+                   "A step is a vector whose first element names it. ")
+                 "The steps are " (string/join ", " step-forms) ".")})
 
 (defn run-program
   "Runs a tactic program, given as data, from STARTED (a result such as repl/goal's
@@ -145,22 +221,32 @@
   [:assumption], [:refine term types], [:rewrite equation options?], [:simplify lemmas? options?],
   [:calc steps], [:induction target] or [:search budget?]. Steps run while the status is :ready or
   :progress; returns the last result (e.g. {:status :proved ...}) or the first other result,
-  such as a failure. An unknown step that is reached throws ex-info with :error/category
-  :repl/unsupported-step.
+  such as a failure. An unknown step that is reached (any value that is not one of these vectors)
+  is refused with {:status :rejected :error {:error/category :repl/unsupported-step :step step
+  :index i} :message ...}, the message listing the steps.
 
   Example:
     (:status (repl/run-program (repl/surface-goal env [:forall [['A 'Prop]] [:-> 'A 'A]]) [[:intro 'A] [:intro 'x] [:assumption]]))
     ;; => :proved"
   [started steps]
   (loop [result started
-         remaining steps]
-    (if-let [step (first remaining)]
-      (if (contains? #{:ready :progress} (:status result))
-        (if (= :search (first step))
-          (recur (search/prove (:state result) (or (second step) {})) (next remaining))
-          (recur (tactic/run (:state result) (compile-step step)) (next remaining)))
-        result)
-      result)))
+         remaining (seq steps)
+         index 0]
+    (if-not remaining
+      result
+      (let [step (first remaining)]
+        (cond
+          (not (contains? #{:ready :progress} (:status result)))
+          result
+
+          (not (and (sequential? step) (contains? step-heads (first step))))
+          (unsupported-step step index)
+
+          (= :search (first step))
+          (recur (search/prove (:state result) (or (second step) {})) (next remaining) (inc index))
+
+          :else
+          (recur (tactic/run (:state result) (compile-step step)) (next remaining) (inc index)))))))
 
 (defn declare-theorem
   "Elaborates quoted surface data and interprets a quoted proof program without host evaluation.
@@ -169,8 +255,9 @@
   (checked directly by the kernel) or [:by steps] (run with repl/run-program). Returns
   kernel/add-declaration's result for an opaque theorem, {:status :accepted :environment ...
   :declaration ...} on success; otherwise the elaboration rejection, the kernel or proof result
-  that was not :proved, or {:status :rejected :error {:error/category
-  :repl/unsupported-proof-form ...}}.
+  that was not :proved (for an unknown step in [:by steps], run-program's {:status :rejected
+  :error {:error/category :repl/unsupported-step ...} :message ...}), or {:status :rejected :error
+  {:error/category :repl/unsupported-proof-form ...}}.
 
   Example:
     (:status (repl/declare-theorem env 'my-identity {:universes []} [:forall [['A 'Prop]] [:-> 'A 'A]] [:by [[:intro 'A] [:intro 'x] [:assumption]]]))

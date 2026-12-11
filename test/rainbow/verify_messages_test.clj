@@ -21,18 +21,23 @@
     (assert (= :accepted (:status r)) (pr-str r))
     (:environment r)))
 
-(def ^:private base
+(defn- add-fixture-declarations
   "Two different propositions and a proof of the second: the axiom fixture/A : Prop, the opaque
   definition fixture/B := A -> A, and the axiom fixture/b : B. Ids are content addresses and aliases
   are not content, so two axioms A B : Prop would be ONE declaration with two aliases, and b would
   prove A as well."
-  (delay (let [prop (term/sort-term term/zero-level)
-               env (add! (environment/empty-environment) {:rainbow/kind :axiom :rainbow/aliases #{'fixture/A} :rainbow/type prop})
-               a (term/constant (environment/resolve-id env 'fixture/A) [])
-               env (add! env {:rainbow/kind :definition :rainbow/aliases #{'fixture/B} :rainbow/type prop
-                              :rainbow/value (term/pi-term a a) :rainbow/transparency :opaque})]
-           (add! env {:rainbow/kind :axiom :rainbow/aliases #{'fixture/b}
-                      :rainbow/type (term/constant (environment/resolve-id env 'fixture/B) [])}))))
+  [env]
+  (let [prop (term/sort-term term/zero-level)
+        env (add! env {:rainbow/kind :axiom :rainbow/aliases #{'fixture/A} :rainbow/type prop})
+        a (term/constant (environment/resolve-id env 'fixture/A) [])
+        env (add! env {:rainbow/kind :definition :rainbow/aliases #{'fixture/B} :rainbow/type prop
+                       :rainbow/value (term/pi-term a a) :rainbow/transparency :opaque})]
+    (add! env {:rainbow/kind :axiom :rainbow/aliases #{'fixture/b}
+               :rainbow/type (term/constant (environment/resolve-id env 'fixture/B) [])})))
+
+(def ^:private base
+  "The fixture declarations in the environment the module is installed into."
+  (delay (add-fixture-declarations (environment/empty-environment))))
 
 (def ^:private A [:const 'fixture/A []])
 
@@ -71,6 +76,24 @@
     (is (string/includes? text "-- The module did not install; fix the error above or name another module.") text)
     (is (not (string/includes? text "Milestone")) text)
     (is (not (string/includes? text "sha256:")) text)))
+
+(deftest a-refused-theorem-names-the-declarations-the-module-installed-itself
+  ;; B-20261110-4: fixture/A and fixture/B are the module's own declarations, not the base's (E2E T-U71,
+  ;; T-U73, rainbow.e2e-probe.refused); the FAIL line printed their content ids
+  (binding [fixture/*declarations* add-fixture-declarations
+            fixture/*specs* refused]
+    (let [r (main/verify-namespace (environment/empty-environment) 'rainbow.fixtures.verify-refusals)
+          text (with-out-str (#'main/print-result r))]
+      (is (not (#'main/ok? r)))
+      (is (re-find #"^FAIL  rainbow\.fixtures\.verify-refusals -- fixture/a-holds is refused by the kernel: " text) text)
+      (is (string/includes? text (str "Term does not inhabit expected type (:kernel/type-mismatch),"
+                                      " expected fixture/A, actual fixture/B")) text)
+      (is (not (string/includes? text "sha256:")) text))
+    (with-redefs [checkpoint/load-checkpoint (constantly {:status :replayed :environment (environment/empty-environment)})]
+      (let [text (with-out-str (#'main/show-main ["fixture/a-holds" "rainbow.fixtures.verify-refusals"]))]
+        (is (re-find #"^FAIL show fixture/a-holds -- rainbow\.fixtures\.verify-refusals did not install:" text) text)
+        (is (string/includes? text "expected fixture/A, actual fixture/B") text)
+        (is (not (string/includes? text "sha256:")) text)))))
 
 (deftest a-proof-that-does-not-elaborate-names-the-theorem-and-the-unbound-name
   (let [[r text] (verify unbound)]

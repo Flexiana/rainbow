@@ -42,6 +42,7 @@
             [rainbow.render :as render]
             [rainbow.canonical :as canonical]
             [rainbow.checkpoint :as checkpoint]
+            [rainbow.edn-text :as edn-text]
             [rainbow.environment :as environment]
             [rainbow.kernel :as kernel]
             [rainbow.persistence :as persistence]))
@@ -113,13 +114,16 @@
 ;; ---------------------------------------------------------------- why a module did not install
 
 (defn- term-by-alias
-  "A kernel term printed with each constant's alias in place of its content id (the id stays when env
-  does not hold the declaration), cut at 240 characters."
-  [env t]
+  "A kernel term printed with each constant's alias in place of its content id, cut at 240 characters.
+  The alias is the one names gives ({id alias}: the refusal's own aliases, from the environment the
+  declaration was checked in, which holds what the module installed before it, B-20261110-4), else
+  the one env gives; the id stays when neither holds the declaration."
+  [env names t]
   (let [s (pr-str (walk/postwalk
                    (fn [x]
                      (if (and (vector? x) (= :const (first x)) (string? (second x)))
-                       (let [alias (some-> (environment/declaration env (second x)) :rainbow/aliases sort first)]
+                       (let [alias (or (get names (second x))
+                                       (some-> (environment/declaration env (second x)) :rainbow/aliases sort first))]
                          (cond (nil? alias) x (seq (nth x 2 nil)) [:const alias (nth x 2)] :else alias))
                        x))
                    t))]
@@ -136,12 +140,12 @@
       (and (map? r) (:error/category r)) (recur (:cause r) (conj acc [nil r]))
       :else acc)))
 
-(defn- refusal-text [env result]
+(defn- refusal-text [env names result]
   (string/join ": " (for [[message error] (refusal-chain result)]
                       (str (or message "refused") " (" (pr-str (:error/category error)) ")"
                            (string/join (for [k [:name :alias :expected :actual]
                                               :let [v (get error k)] :when (some? v)]
-                                          (str ", " (name k) " " (term-by-alias env v))))))))
+                                          (str ", " (name k) " " (term-by-alias env names v))))))))
 
 (defn- spec-sites
   "Where a surface expression stands in the loaded theorem specs (public vars whose name mentions
@@ -162,19 +166,21 @@
   "Why installing a module threw, for a FAIL line (B-20261105-2): the declaration the kernel refused,
   with the kernel's reason and its expected and actual types (by alias), or the theorem whose
   statement or proof did not elaborate, with the elaborator's reason; otherwise the exception's
-  message."
+  message. env is the environment the module was installed into; a declaration the module added
+  itself is named by the :aliases milestone-support puts in the ex-data (B-20261110-4)."
   [env ^Throwable t]
   (let [data (ex-data t)
-        result (:result data)]
+        result (:result data)
+        names (when (map? (:aliases data)) (:aliases data))]
     (cond
       (empty? (refusal-chain result)) (or (.getMessage t) (.getName (class t)))
       ;; milestone-support add-spec throws {:name :producer :result <the kernel's refusal>}
-      (symbol? (:name data)) (str (:name data) " is refused by the kernel: " (refusal-text env result))
+      (symbol? (:name data)) (str (:name data) " is refused by the kernel: " (refusal-text env names result))
       ;; milestone-support elaborate! throws {:expression :result <the elaborator's refusal>}
       (contains? data :expression) (let [sites (spec-sites (:expression data))]
                                      (str (if (seq sites) (string/join ", " sites) "a module expression")
-                                          " does not elaborate: " (refusal-text env result)))
-      :else (str (.getMessage t) ": " (refusal-text env result)))))
+                                          " does not elaborate: " (refusal-text env names result)))
+      :else (str (.getMessage t) ": " (refusal-text env names result)))))
 
 (defn- file-path?
   "True when a namespace argument is a source file path (B-20261105-7)."
@@ -348,11 +354,16 @@
         (zero? (alength data)) ["the file is empty" name-one]
         (binary/binary? data) ["the file is a binary proof bundle, not a checkpoint" bundle-next]
         :else
-        (let [v (cond (gzip-data? data) (gzip-first-value path)
-                      (utf-8-text? data) (edn/read-string (String. ^bytes data "UTF-8"))
+        (let [text (when (and (not (gzip-data? data)) (utf-8-text? data)) (String. ^bytes data "UTF-8"))
+              ;; B-20261110-1: a leading byte order mark is not EDN content; skip it to say what the file is
+              v (cond (gzip-data? data) (gzip-first-value path)
+                      text (edn/read-string (edn-text/without-byte-order-mark text))
                       :else ::unreadable)]
           (cond
             (= ::unreadable v) nil
+            (and text (not= text (edn-text/without-byte-order-mark text)) (checkpoint-map? v))
+            ["the file starts with a UTF-8 byte order mark (U+FEFF), which the checkpoint reader takes for EDN content"
+             "Save the file without the mark (UTF-8 without BOM), or name the compressed checkpoint (.edn.gz)."]
             (nil? v) ["the file holds no EDN value" name-one]
             (and (map? v) (contains? v :rainbow.bundle/schema-version))
             [(str "the file is a proof bundle (schema " (pr-str (:rainbow.bundle/schema-version v)) "), not a checkpoint")
@@ -692,29 +703,27 @@
       {:ok? false :error (.getMessage t)})))
 
 (defn- read-one-edn-form
-  "The one EDN value in text (nil when it holds none). B-20261102-21: edn/read-string read the first
-  form and ignored the rest; a second form is refused, as the binary reader refuses one."
+  "The one EDN value in text (nil when it holds none), read by rainbow.edn-text/read-one: a leading UTF-8
+  byte order mark is skipped (B-20261110-1), and a second form is refused (B-20261102-21: edn/read-string
+  read the first form and ignored the rest), as the binary reader refuses one."
   [^String text]
-  (with-open [in (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. text))]
-    (let [eof (Object.)
-          ;; a line-numbering reader wraps a syntax error in a ReaderException; report the error itself
-          read! #(try (edn/read {:eof eof} in)
-                      (catch clojure.lang.EdnReader$ReaderException e (throw (or (.getCause e) e))))
-          value (read!)]
-      (when-not (identical? eof value)
-        (let [line (.getLineNumber in)]
-          (when-not (identical? eof (read!))
-            (throw (ex-info (str "the file holds more than one EDN form (another follows the first, which ends on line " line ")")
-                            {:bundle/reason :more-than-one-form
-                             :bundle/check "Keep one bundle per file; lein verify --bundle takes several files."})))))
-      (when-not (identical? eof value) value))))
+  (try (edn-text/read-one text)
+       (catch clojure.lang.ExceptionInfo e
+         (throw (if (= :more-than-one-form (:edn-text/problem (ex-data e)))
+                  (ex-info (.getMessage e)
+                           (assoc (ex-data e)
+                                  :bundle/reason :more-than-one-form
+                                  :bundle/check "Keep one bundle per file; lein verify --bundle takes several files.")
+                           e)
+                  e)))))
 
 (defn read-bundle
   "A bundle file in any encoding: EDN (plain or shared) or the binary file format.
 
   path is a file path string. A file that starts with the binary magic is unpacked by
   rainbow.bundle.binary/unpack (giving the shared, schema-3 map); anything else is read as one
-  UTF-8 EDN form, and anything after that form but whitespace and comments is refused. The bundle
+  UTF-8 EDN form by rainbow.edn-text/read-one (a leading byte order mark is skipped), and anything
+  after that form but whitespace and comments is refused. The bundle
   is returned as stored: a shared bundle is not decoded (check-bundle does that). Nothing else is
   validated here; a missing file, malformed EDN, a second EDN form or a malformed binary file
   throws.
@@ -768,12 +777,22 @@
         (throw (ex-info (not-a-bundle-message why path checkpoint?) {})))
       (let [bundle (try (read-bundle path)
                         (catch Exception e
-                          (throw (ex-info (if-let [check (:bundle/check (ex-data e))]
-                                            (str "not a proof bundle: " (.getMessage e) " -- " check)
-                                            (str "not readable as a proof bundle: " (or (.getMessage e) (.getName (class e)))
-                                                 " -- Check that the file is complete (a copy cut short ends in the middle of a form)"
-                                                 " and is a proof bundle: EDN, or the binary file share-bundle --binary writes."))
-                                          {}))))]
+                          (let [{:edn-text/keys [problem eof? line]} (ex-data e)
+                                message (or (.getMessage e) (.getName (class e)))]
+                            (throw (ex-info (cond
+                                              (:bundle/check (ex-data e))
+                                              (str "not a proof bundle: " message " -- " (:bundle/check (ex-data e)))
+                                              ;; B-20261109-1: the reader stopped on something it cannot read before
+                                              ;; the end of the text, so a copy cut short is not the reason
+                                              (and (= :unreadable problem) (not eof?))
+                                              (str "not readable as a proof bundle: " message
+                                                   " -- Check the EDN on line " line ", where the reader stopped;"
+                                                   " a proof bundle is EDN, or the binary file share-bundle --binary writes.")
+                                              :else
+                                              (str "not readable as a proof bundle: " message
+                                                   " -- Check that the file is complete (a copy cut short ends in the middle of a form)"
+                                                   " and is a proof bundle: EDN, or the binary file share-bundle --binary writes."))
+                                            {})))))]
         (when-let [why (not-a-bundle-reason bundle (alength data))]
           (throw (ex-info (not-a-bundle-message why path (checkpoint-map? bundle)) {})))
         bundle))))

@@ -1,13 +1,20 @@
 (ns rainbow.math.rational.signed.convergence
-  "Real-analysis roadmap step 5: the epsilon-N convergence predicate over signed-rational
-  sequences, and the SQUEEZE THEOREM -- the first genuinely-frontier analysis result and
-  the checkpoint that the epsilon-N machinery goes through in this kernel.
+  "Real-analysis roadmap step 5: an epsilon-N predicate over signed-rational sequences and
+  the SQUEEZE THEOREM's proof shape through it.
 
     analysis/close L eps x   :=  (L - eps <= x)  AND  (x <= L + eps)      (order band)
     analysis/converges s L M :=  forall eps n, M eps <= n  ->  close L eps (s n)
 
     analysis/squeeze : a <= s <= b pointwise, a -> L, b -> L  ==>  s -> L
       with combined modulus  M eps = Ma eps + Mb eps.
+
+  analysis/converges is NOT ordinary convergence: it quantifies over EVERY signed radius,
+  negative ones included. At eps = -1 and n = M(-1) it asks L + 1 <= s(n) <= L - 1, so no
+  sequence inhabits it (not even a constant one), and the squeeze theorem below is vacuously
+  true. It is kept unchanged because committed theorems mention it; the non-vacuous
+  predicates are analysis/converges-nonnegative (rainbow.math.rational.signed.limit-scalar-laws)
+  and the reciprocal-ladder analysis/signed-rate-null
+  (rainbow.math.linear.matrix.affine-half-iterate-converges).
 
   The squeeze needs no new signed arithmetic -- only the signed order transitivity from
   step 4: for n >= Ma+Mb we get n >= Ma and n >= Mb (nat le-add via witnesses), read off

@@ -1,10 +1,15 @@
 (ns rainbow.rewrite-test
-  (:require [clojure.test :refer :all]
+  (:require [clojure.string :as string]
+            [clojure.test :refer :all]
+            [rainbow.algebra.finite :as finite]
+            [rainbow.data.inductive :as inductive]
             [rainbow.elaborate :as elaborate]
             [rainbow.environment :as environment]
             [rainbow.kernel :as kernel]
             [rainbow.math.logic.equality :as equality]
+            [rainbow.math.logic.function :as function]
             [rainbow.proof :as proof]
+            [rainbow.search :as search]
             [rainbow.tactic :as tactic]))
 
 (defn theorem-target [environment alias]
@@ -130,3 +135,71 @@
     (is (= :checked (get-in result [:kernel :status])))
     (is (= :proved (:status redex-result)))
     (is (= :checked (get-in redex-result [:kernel :status])))))
+
+(def ^:private nat (function/const* 'data/Nat []))
+(defn- nat-eq [left right] (function/equality [:succ [:zero]] nat left right))
+
+(defn- nat-state
+  "The state after introducing the first COUNT binders of SURFACE, elaborated in the inductive
+  environment (data/Nat with numeral literals, equality/Eq)."
+  [surface count]
+  (let [environment (inductive/build-environment)
+        target (:term (elaborate/core-expression environment surface))]
+    (:state (tactic/run (:state (proof/start environment target))
+                        (tactic/repeat (tactic/intro) {:max count})))))
+
+(deftest rewrite-with-a-side-over-the-normalization-budget-fails-with-a-category
+  ;; B-20261116-6: h : x = 1000001. The unary normal form of 1000001 exceeds the kernel's
+  ;; 1,000,000 :max-unary-nodes, so proof/normal gives nil for that side, and rewrite threw a raw
+  ;; IllegalArgumentException (term/shift of nil) out of tactic/run and search/prove.
+  (let [state (nat-state (function/forall [['x nat] ['h (nat-eq 'x [:nat 1000001])]] (nat-eq 'x 'x)) 2)]
+    (is (nil? (proof/normal (:proof/environment state) [:nat 1000001])) "precondition")
+    (doseq [direction [:forward :backward]]
+      (let [result (tactic/run state (tactic/rewrite [:bound 0] {:direction direction}))]
+        (is (= :failure (:status result)) (pr-str direction))
+        (is (= :tactic/normalization-failed (get-in result [:failure :failure/category])))
+        (is (= {:role :right :term [:nat 1000001]} (get-in result [:failure :failure/detail])))
+        (is (= state (:state result)) "the state is returned unchanged")
+        (is (string/includes? (get-in result [:failure :failure/message] "") "budget"))))))
+
+(deftest rewrite-induction-and-case-search-walk-numeral-literals
+  ;; Found 2026-11-17 in the B-20261116-6 window: the subterm walkers of rewrite and induction
+  ;; (tactic/replace-subterm) and of the search's local case steps (contains-free-bound?) had no
+  ;; clause for a [:nat n] literal, so a goal holding a numeral threw a raw IllegalArgumentException
+  ;; "No matching clause: :nat" out of tactic/run and search/prove.
+  (let [goal (function/forall [['x nat] ['h (nat-eq 'x [:nat 3])]] (nat-eq 'x [:nat 5]))
+        rewritten (tactic/run (nat-state goal 2) (tactic/rewrite [:bound 0] {:direction :backward}))
+        inducted (tactic/run (nat-state goal 1) (tactic/induction [:bound 0]))
+        environment (inductive/build-environment)
+        searched (search/prove (:state (proof/start environment (:term (elaborate/core-expression environment goal))))
+                               {:states 8 :native-inductive-cases? true})]
+    (is (= :progress (:status rewritten)) (pr-str (:failure rewritten)))
+    (is (= :progress (:status inducted)) (pr-str (:failure inducted)))
+    (is (= 2 (count (:goals inducted))) "zero and successor cases")
+    (is (= :blocked (:status searched)) "x = 3 -> x = 5 is false; the search ends without throwing")))
+
+(def ^:private finite-algebra (delay (:environment (finite/build))))
+
+(deftest rewrite-with-nat-add-zero-right-on-goals-holding-literals-on-each-side
+  ;; B-20261126-ux-1 (public v1.5.5): the documented first-proof goal 2 + 0 = 2, rewritten with the
+  ;; correct step algebra/nat-add-zero-right 2, threw "No matching clause: :nat" out of
+  ;; tactic/rewrite, as did 2 + 0 = 1 + 1. A literal on the left, on the right and on both sides
+  ;; must give :progress, and the rewritten goal must close with reflexivity (kernel-checked).
+  (let [environment @finite-algebra
+        core (fn [surface] (:term (elaborate/core-expression environment surface)))
+        add (fn [left right] (finite/app finite/add left right))
+        lemma (core (finite/app '[:const algebra/nat-add-zero-right []] [:nat 2]))
+        goals {"2 + 0 = 2" (finite/eq (add [:nat 2] finite/zero) [:nat 2])
+               "2 + 0 = 1 + 1" (finite/eq (add [:nat 2] finite/zero) (add [:nat 1] [:nat 1]))
+               "2 = 2 + 0" (finite/eq [:nat 2] (add [:nat 2] finite/zero))}]
+    (doseq [[label surface] goals
+            direction [:forward :backward]]
+      (let [state (:state (proof/start environment (core surface)))
+            rewritten (try (tactic/run state (tactic/rewrite lemma {:direction direction}))
+                           (catch Exception error {:threw (str (class error) ": " (.getMessage error))}))
+            closed (when (= :progress (:status rewritten))
+                     (tactic/run (:state rewritten) (tactic/reflexivity)))]
+        (is (= :progress (:status rewritten))
+            (str label " " direction ": " (pr-str (or (:threw rewritten) (:failure rewritten)))))
+        (is (= :proved (:status closed)) (str label " " direction ": " (pr-str (:failure closed))))
+        (is (= :checked (get-in closed [:kernel :status])) (str label " " direction))))))

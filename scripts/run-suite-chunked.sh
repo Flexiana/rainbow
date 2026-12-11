@@ -149,8 +149,31 @@ if [ "$start_chunk" -gt "$last_chunk" ]; then
   echo "start chunk $start_chunk exceeds the $last_chunk available chunks; nothing would run" >&2
   exit 2
 fi
+
+# WHICH namespaces each chunk holds, as a SHA-256 of its namespace names, one per
+# line in run order. Every row records it, and a resumed run carries a row only
+# when the digest equals this run's digest for that chunk. A namespace COUNT is
+# not enough: a namespace added between runs, or a different RAINBOW_NS_FILTER,
+# moves names between chunks while each chunk keeps its size, and a row counted
+# that way vouched for namespaces it never ran (B-20261116-1).
+sha256_lines() {
+  if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi \
+    | awk '{ print $1 }'
+}
+chunk_digests=()
+for ((i = 1; i <= last_chunk; i++)); do
+  chunk_digests[i]="$(printf '%s\n' "${all_namespaces[@]:(i - 1) * chunk_size:chunk_size}" | sha256_lines)"
+  if [[ ! "${chunk_digests[i]}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "cannot compute a SHA-256 of chunk $i's namespace list (need sha256sum or shasum)" >&2
+    exit 2
+  fi
+done
+
 mkdir -p "$(dirname -- "$results")"
-header=$'chunk\tstatus\ttests\tassertions\tfailures\terrors\tnamespaces\tseconds'
+# The namespaces_sha256 column is new with B-20261116-1. A results file written
+# before it has a different header, so none of its rows is carried over: they
+# do not say which namespaces they ran.
+header=$'chunk\tstatus\ttests\tassertions\tfailures\terrors\tnamespaces\tseconds\tnamespaces_sha256'
 
 # A fresh run starts a fresh results file. A RESUMED run keeps the rows of the
 # chunks before the start chunk -- they are the evidence for those chunks -- and
@@ -158,6 +181,9 @@ header=$'chunk\tstatus\ttests\tassertions\tfailures\terrors\tnamespaces\tseconds
 # evidence away and let the run print SUITE PASSED over its own chunks only
 # (B-20261102-7).
 carried_rows=""
+if [ "$start_chunk" -gt 1 ] && [ -f "$results" ] && [ "$(head -1 "$results")" != "$header" ]; then
+  echo "warning: $results has a different header (an older format?); none of its rows is carried over" >&2
+fi
 if [ "$start_chunk" -gt 1 ] && [ -f "$results" ] && [ "$(head -1 "$results")" = "$header" ]; then
   carried_rows="$(awk -F'\t' -v s="$start_chunk" '
     NR > 1 && $1 ~ /^[0-9]+$/ && $1 + 0 < s { row[$1 + 0] = $0 }
@@ -180,9 +206,10 @@ sum_failures=0
 sum_errors=0
 
 # Judge the carried rows as if this run had produced them. A chunk before the
-# start chunk with no row, or with a row whose namespace count does not match
-# this run's chunking (a different chunk size or namespace filter), is
-# UNVERIFIED: nothing in the results file vouches for it.
+# start chunk with no row, or with a row whose namespace count or namespace
+# digest does not match this run's chunk (a different chunk size, a namespace
+# added or removed, a different RAINBOW_NS_FILTER), is UNVERIFIED: nothing in
+# the results file vouches for the namespaces this run would put in it.
 carried=()
 while IFS= read -r line; do
   [ -n "$line" ] && carried[${line%%$'\t'*}]="$line"
@@ -192,9 +219,9 @@ carried_count=0
 for ((i = 1; i < start_chunk; i++)); do
   expected=$(( total - (i - 1) * chunk_size ))
   [ "$expected" -le "$chunk_size" ] || expected="$chunk_size"
-  IFS=$'\t' read -r _ row_status row_tests row_assertions row_failures row_errors row_namespaces _ \
+  IFS=$'\t' read -r _ row_status row_tests row_assertions row_failures row_errors row_namespaces _ row_digest \
     <<< "${carried[i]:-}"
-  if [ "${row_namespaces:-}" != "$expected" ]; then
+  if [ "${row_namespaces:-}" != "$expected" ] || [ "${row_digest:-}" != "${chunk_digests[i]}" ]; then
     unverified+=("$i"); continue
   fi
   case "$row_status" in
@@ -257,8 +284,8 @@ for ((start = 0; start < total; start += chunk_size)); do
 
   if [ -z "$ran_line" ] || [ -z "$tally_line" ]; then
     terminated=$((terminated + 1))
-    printf '%d\tTERMINATED\t-\t-\t-\t-\t%d\t%d\n' \
-      "$chunk_index" "${#chunk[@]}" "$chunk_seconds" >> "$results"
+    printf '%d\tTERMINATED\t-\t-\t-\t-\t%d\t%d\t%s\n' \
+      "$chunk_index" "${#chunk[@]}" "$chunk_seconds" "${chunk_digests[chunk_index]}" >> "$results"
     echo "chunk $chunk_index TERMINATED (exit $exit_code, no summary written): $log" >&2
     continue
   fi
@@ -280,9 +307,9 @@ for ((start = 0; start < total; start += chunk_size)); do
     failed=$((failed + 1))
   fi
 
-  printf '%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n' \
+  printf '%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n' \
     "$chunk_index" "$status" "$tests" "$assertions" "$failures" "$errors" \
-    "${#chunk[@]}" "$chunk_seconds" >> "$results"
+    "${#chunk[@]}" "$chunk_seconds" "${chunk_digests[chunk_index]}" >> "$results"
   echo "chunk $chunk_index $status: exit $exit_code, $tests tests, $assertions assertions, $failures failures, $errors errors, ${chunk_seconds}s"
 done
 
@@ -299,7 +326,8 @@ echo "per-chunk results: $results"
 
 incomplete=0
 if [ "${#unverified[@]}" -gt 0 ]; then
-  echo "SUITE INCOMPLETE: $(chunk_ranges "${unverified[@]}") before the resume point have no matching row in $results." >&2
+  echo "SUITE INCOMPLETE: $(chunk_ranges "${unverified[@]}") before the resume point have no matching row in $results" \
+       "(a row matches only if it ran exactly the namespaces this run puts in that chunk)." >&2
   echo "Nothing vouches for them: run them (RAINBOW_START_CHUNK=${unverified[0]}), or rerun from chunk 1." >&2
   incomplete=1
 fi

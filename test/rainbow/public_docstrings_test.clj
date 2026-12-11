@@ -9,6 +9,7 @@
             [rainbow.bundle.binary]
             [rainbow.bundle.shared]
             [rainbow.checkpoint]
+            [rainbow.edn-text]
             [rainbow.elaborate]
             [rainbow.main]
             [rainbow.math.logic.function]
@@ -26,12 +27,13 @@
             [rainbow.view]
             [rainbow.view.lp]))
 
-;; The 23 namespaces of the 2026-W45 usability count, minus the four trusted-base namespaces.
+;; The 23 namespaces of the 2026-W45 usability count, minus the four trusted-base namespaces, plus rainbow.edn-text
+;; (the shared EDN file reader, B-20261110-1).
 (def user-namespaces
   '[rainbow.elaborate rainbow.proof rainbow.tactic rainbow.simp rainbow.search rainbow.reuse rainbow.module
     rainbow.checkpoint rainbow.main rainbow.render rainbow.view rainbow.view.lp rainbow.or.lp-certificate
     rainbow.session rainbow.repl rainbow.math.logic.function rainbow.math.milestone-support
-    rainbow.bundle.binary rainbow.bundle.shared])
+    rainbow.bundle.binary rainbow.bundle.shared rainbow.edn-text])
 
 (defn- documented-with-example? [v]
   (let [doc (:doc (meta v))]

@@ -10,7 +10,8 @@
   minimizer (the loss is convex), so no iteration is needed. Proved native and
   axiom-free: the slope as exact rational division of covariance by variance; a
   worked slope; and that when covariance equals variance the slope is 1 (x and y
-  move together one-for-one). The covariance and variance computations (which need
+  move together one-for-one) in the concrete case covariance = variance = 2. For a
+  positive variance only: with variance 0 nnrat/divide returns 0, not 1. The covariance and variance computations (which need
   centred sums) are executable; what is proved is the normal-equation slope.
 
   Requires nnrat/divide (division is the rational-division capability, composed

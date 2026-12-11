@@ -114,10 +114,11 @@
 (defn- from-nat* [n] (function/app (function/const* 'bin/from-nat []) n))
 
 ;; bin/bit-length : Bin -> Nat -- the number of digit constructors. A structural
-;; O(log magnitude) operation: on 2^k (bin-even^k bin-zero, k constructors) it
-;; reduces in O(k) steps, whereas to-nat of the same value is 2^k in unary and is
-;; unreachable. This is the concrete demonstration that Bin operations are
-;; magnitude-INDEPENDENT (the point of the whole module).
+;; O(log magnitude) operation: on 2^k (bin-even^k (bin-odd bin-zero), k + 1 constructors)
+;; it reduces in O(k) steps, whereas to-nat of the same value is 2^k in unary and is
+;; unreachable. (bin-even^k bin-zero is the non-canonical zero for every k, not 2^k.)
+;; This is the concrete demonstration that Bin operations are magnitude-INDEPENDENT
+;; (the point of the whole module).
 (def bit-length-spec
   {:name 'bin/bit-length
    :universes []
